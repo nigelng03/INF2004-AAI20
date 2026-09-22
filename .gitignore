@@ -1,0 +1,48 @@
+# -------------------------
+# macOS
+# -------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+
+
+# -------------------------
+# CMake build files
+# -------------------------
+build/
+build-*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+
+
+# -------------------------
+# Compiled binaries
+# -------------------------
+*.o
+*.obj
+*.elf
+*.uf2
+*.bin
+*.hex
+*.map
+*.out
+
+
+# -------------------------
+# Temporary files
+# -------------------------
+*.tmp
+*.temp
+*.log
+*~
+*.swp
+*.swo
+
+
+# -------------------------
+# IDE-specific files
+# -------------------------
+.idea/
