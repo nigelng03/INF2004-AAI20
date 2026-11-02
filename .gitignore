@@ -46,3 +46,12 @@ compile_commands.json
 # IDE-specific files
 # -------------------------
 .idea/
+
+# -------------------------
+# Robocar firmware
+# -------------------------
+# PRIVATE: hotspot name/password + broker IP. Copy wifi_secrets_example.h.
+wifi_secrets.h
+build_host/
+__pycache__/
+*.pyc

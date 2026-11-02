@@ -1,0 +1,117 @@
+"""Decode the car's binary MQTT frames on the PC (format: subsystems/buddy1_wifi_telemetry/frame.h).
+
+  python tools/decode_frames.py t  <hex>     telemetry frame (14 bytes)
+  python tools/decode_frames.py hb <hex>     heartbeat (4 bytes)
+  python tools/decode_frames.py e  <hex>     event (4 bytes)
+  python tools/decode_frames.py c  START|STOP|SPEED <mm/s>|NAV LEFT ...   -> command byte
+
+Live view (needs paho-mqtt):  python tools/decode_frames.py live <broker-ip>
+"""
+import sys
+
+STATES = ["IDLE", "CALIBRATING", "FOLLOW", "LOST", "AVOID", "STOPPED"]
+STOPS = ["NONE", "USER", "LINE_LOST", "OFF_TRACK", "STALL", "COLLISION", "BARCODE", "BYPASS_FAILED"]
+NAVS = ["NONE", "LEFT", "RIGHT", "STRAIGHT", "UTURN", "STOP"]
+FAULTS = ["MOTOR_STALL", "ENCODER", "IMU", "NO_ECHO", "WIFI_LOST", "MQTT_LOST", "LINE_LOST", "OFF_TRACK"]
+EVENTS = ["NONE", "BARCODE", "HUMP", "COLLISION", "REMOTE_CMD", "JUNCTION"]
+CODE39 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. *$/+%"
+COMMANDS = {"START": 1, "STOP": 2, "SPEED": 3, "NAV": 4}
+
+
+class Bits:
+    def __init__(self, data):
+        self.data, self.pos = data, 0
+
+    def get(self, n, signed=False):
+        v = 0
+        for _ in range(n):
+            byte, bit = divmod(self.pos, 8)
+            v = (v << 1) | ((self.data[byte] >> (7 - bit)) & 1)
+            self.pos += 1
+        if signed and v & (1 << (n - 1)):
+            v -= 1 << n
+        return v
+
+
+def name(table, i):
+    return table[i] if i < len(table) else str(i)
+
+
+def telemetry(data):
+    b = Bits(data)
+    if b.get(3) != 1:
+        raise ValueError("unknown frame version")
+    t = {"seq": b.get(8), "state": name(STATES, b.get(3)), "stop_reason": name(STOPS, b.get(3)),
+         "pending_nav": name(NAVS, b.get(3))}
+    f = b.get(8)
+    t["faults"] = [FAULTS[i] for i in range(8) if f & (1 << i)]
+    t["speed_left_mm_s"], t["speed_right_mm_s"] = b.get(11, True), b.get(11, True)
+    t["distance_cm"] = b.get(16)
+    t["line_error"] = b.get(5, True)
+    t["line_lost"], t["crossing"], t["off_track"] = bool(b.get(1)), bool(b.get(1)), bool(b.get(1))
+    o = b.get(9)
+    t["obstacle_cm"] = None if o == 511 else o
+    t["pitch_deg"] = b.get(8, True) / 2
+    s = b.get(6)
+    t["last_barcode"] = CODE39[s] if s < len(CODE39) else None
+    t["last_hump_mm"] = b.get(8)
+    return t
+
+
+def heartbeat(data):
+    b = Bits(data)
+    b.get(3)
+    return {"uptime_s": b.get(21), "rssi_dbm": b.get(8, True)}
+
+
+def event(data):
+    b = Bits(data)
+    kind = b.get(4)
+    payload = b.get(28)
+    e = {"type": name(EVENTS, kind), "payload": hex(payload)}
+    if kind == 1:                                   # barcode_result_t (LSB-first bit-field)
+        c0, length, valid = payload & 0x3F, (payload >> 18) & 3, (payload >> 23) & 1
+        e.update(valid=bool(valid), text=CODE39[c0] if valid and length else None,
+                 command=name(NAVS, (payload >> 20) & 7))
+    elif kind == 2:                                 # hump_result_t
+        e.update(peak_mm=payload & 0xFF, length_mm=((payload >> 8) & 0xFF) * 4,
+                 max_pitch_deg=(payload >> 16) & 0x3F)
+    return e
+
+
+def command(words):
+    cmd = COMMANDS[words[0].upper()]
+    arg = 0
+    if cmd == 3:
+        arg = min(31, int(words[1]) // 16)
+    elif cmd == 4:
+        arg = NAVS.index(words[1].upper())
+    return bytes([(cmd << 5) | arg])
+
+
+def live(broker):
+    import paho.mqtt.client as mqtt
+    decoders = {"t": telemetry, "hb": heartbeat, "e": event}
+
+    def on_message(_c, _u, msg):
+        kind = msg.topic.rsplit("/", 1)[-1]
+        if kind in decoders:
+            print(msg.topic, decoders[kind](msg.payload))
+        elif kind == "s":
+            print(msg.topic, "online" if msg.payload == b"\x01" else "offline")
+
+    client = mqtt.Client()
+    client.on_message = on_message
+    client.connect(broker)
+    client.subscribe("robocar/#")
+    client.loop_forever()
+
+
+if __name__ == "__main__":
+    kind, rest = sys.argv[1], sys.argv[2:]
+    if kind == "live":
+        live(rest[0])
+    elif kind == "c":
+        print(command(rest).hex())
+    else:
+        print({"t": telemetry, "hb": heartbeat, "e": event}[kind](bytes.fromhex(rest[0])))

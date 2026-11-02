@@ -69,4 +69,19 @@ INF2004-AAI20/
 
 ## Status
 
-This repository currently reflects **structure only**. Hardware drivers, subsystem logic, RTOS coordination, and vehicle-level control have been separated into their respective directories to support independent development and later integration, but implementation, pin assignments, RTOS task priorities, and build configuration have not yet been confirmed.
+On `main`, this repository reflects **structure only**.
+
+The branch **`feature/freertos-firmware`** contains a complete, working firmware in this
+structure (all five Buddy subsystems + the vehicle controller), tested on the team's car.
+It is built with the Pico C SDK and **FreeRTOS** (single core, as in Lab 5) instead of
+µT-Kernel: the team still needs to confirm which RTOS to use.
+
+### Getting started (branch `feature/freertos-firmware`)
+```sh
+git clone --recurse-submodules -b feature/freertos-firmware https://github.com/nigelng03/INF2004-AAI20.git
+cd INF2004-AAI20
+sh tools/build.sh              # needs the Raspberry Pi Pico VS Code extension (~/.pico-sdk)
+sh tools/build.sh flash        # car on USB
+sh tests/host/run_host_tests.sh  # PC unit tests (any gcc)
+```
+Full setup, rules and the car's controls: **`CLAUDE.md`**. Design: `docs/`.
