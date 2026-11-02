@@ -11,9 +11,16 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
 1. Install **VS Code** + the **Raspberry Pi Pico** extension. Create or open any Pico
    C project once, so it downloads the SDK 2.x, ARM toolchain, CMake, Ninja, picotool
    and pioasm into `~/.pico-sdk` (Windows: `C:\Users\<you>\.pico-sdk`).
-2. Clone **with submodules** (FreeRTOS is a submodule in `lib/FreeRTOS-Kernel`):
-   `git clone --recurse-submodules -b feature/freertos-firmware https://github.com/nigelng03/INF2004-AAI20.git`
-   (already cloned? `git submodule update --init`)
+2. Clone, then fetch the FreeRTOS submodule (`lib/FreeRTOS-Kernel`), tested on Windows:
+   ```sh
+   git config --global core.longpaths true   # Windows only, once: FreeRTOS has paths > 260 chars
+   git clone -b feature/freertos-firmware https://github.com/nigelng03/INF2004-AAI20.git
+   cd INF2004-AAI20
+   git submodule update --init               # NOT --recursive / --recurse-submodules
+   ```
+   Don't use `--recurse-submodules`: it also tries FreeRTOS's own nested
+   community-ports submodule, which isn't needed and fails on Windows.
+   (`tools/build.sh` also runs the submodule init for you if it's missing.)
 3. Build: `sh tools/build.sh` -> `build/robocar.uf2`. On Windows use **Git Bash**.
    The script finds the newest SDK/toolchain versions in `~/.pico-sdk` by itself.
    Use `sh tools/build.sh clean` after changing CMakeLists.txt or moving files.

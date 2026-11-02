@@ -78,8 +78,10 @@ It is built with the Pico C SDK and **FreeRTOS** (single core, as in Lab 5) inst
 
 ### Getting started (branch `feature/freertos-firmware`)
 ```sh
-git clone --recurse-submodules -b feature/freertos-firmware https://github.com/nigelng03/INF2004-AAI20.git
+git config --global core.longpaths true   # Windows only, once
+git clone -b feature/freertos-firmware https://github.com/nigelng03/INF2004-AAI20.git
 cd INF2004-AAI20
+git submodule update --init    # FreeRTOS kernel (not --recursive)
 sh tools/build.sh              # needs the Raspberry Pi Pico VS Code extension (~/.pico-sdk)
 sh tools/build.sh flash        # car on USB
 sh tests/host/run_host_tests.sh  # PC unit tests (any gcc)
