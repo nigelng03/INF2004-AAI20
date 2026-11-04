@@ -855,6 +855,7 @@ controller_test_drive (void)
     ui_beep(3u, 120u, 1800u);
     vTaskDelay(pdMS_TO_TICKS(START_DELAY_MS));
     g_ctrl.max_hump_mm = 0u;          /* Report only this drive's ramps. */
+    controller_publish_status();      /* Telemetry shows the reset now. */
     imu_start_log();                  /* Read back later: console 'j'. */
     b_done = motion_drive_distance(BARCODE_TEST_MM, BARCODE_TEST_SPEED_MM_S,
                                    controller_abort_requested);
@@ -898,6 +899,7 @@ controller_start (void)
     g_ctrl.crossing        = false;
     g_ctrl.obstacle_paused = false;
     g_ctrl.max_hump_mm     = 0u;      /* A new run. */
+    controller_publish_status();
     controller_set_state(STATE_FOLLOW, STOP_NONE);
 }
 

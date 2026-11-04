@@ -97,15 +97,23 @@ def live(broker):
     def on_message(_c, _u, msg):
         kind = msg.topic.rsplit("/", 1)[-1]
         if kind in decoders:
-            print(msg.topic, decoders[kind](msg.payload))
+            print(msg.topic, decoders[kind](msg.payload), flush=True)
         elif kind == "s":
-            print(msg.topic, "online" if msg.payload == b"\x01" else "offline")
+            print(msg.topic, "online" if msg.payload == b"\x01" else "offline",
+                  flush=True)
 
-    client = mqtt.Client()
+    try:                                      # paho-mqtt 2.x
+        client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2)
+    except AttributeError:                    # paho-mqtt 1.x
+        client = mqtt.Client()
     client.on_message = on_message
     client.connect(broker)
     client.subscribe("robocar/#")
-    client.loop_forever()
+    print(f"listening on {broker} for robocar/# - Ctrl+C to stop", flush=True)
+    try:
+        client.loop_forever()
+    except KeyboardInterrupt:
+        print("stopped")
 
 
 if __name__ == "__main__":
