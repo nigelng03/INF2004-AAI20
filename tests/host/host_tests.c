@@ -77,6 +77,10 @@ static int32_t host_drive_over(float32_t height, float32_t length,
                                packed_hump_result_t * p_last);
 static int32_t host_speed_up_blip(float32_t fake_deg, float32_t length);
 static void    host_test_hump(void);
+static void    host_test_side_ramp(void);
+static int32_t host_replay_ramp(int16_t const * p_roll, uint32_t count,
+                                float32_t level, hump_lift_t * p_lift,
+                                packed_hump_result_t * p_last);
 static uint8_t host_box_scan(obstacle_profile_point_t * p_points,
                              float32_t distance, float32_t half_width,
                              bool b_wall_left);
@@ -103,6 +107,7 @@ main (void)
         {"track sheets", host_test_track_sheets},
         {"barcode scan", host_test_barcode_scan},
         {"hump", host_test_hump},
+        {"side ramp", host_test_side_ramp},
         {"obstacle profile", host_test_obstacle},
         {"motion calc", host_test_motion_calc},
         {"line logic", host_test_line},
@@ -844,6 +849,322 @@ host_test_hump (void)
     CHECK(0 == host_drive_over(2.0f, 300.0f, &result));
     CHECK(0 == host_speed_up_blip(6.0f, 150.0f));  /* Speeding up.  */
     CHECK(0 == host_speed_up_blip(-6.0f, 150.0f)); /* Braking.      */
+}
+
+/* Roll (0.1 deg) every 20 ms from imu_223724.txt (2026-11-04): pushed by
+ * hand, about 4 s of rocking (up to 6 deg, which read as a 13 mm ramp before
+ * the steadiness gate), then one wheel slowly up the ~9 mm ramp, still on top
+ * at the end.
+ */
+static int16_t const g_real_ramp_roll[] =
+{
+    5, 4, 4, 1, 1, 2, 2, 3, 1, 2, 8, 3,
+    6, 7, -6, 7, -8, -2, 2, -1, 1, 5, -2, 4,
+    3, 9, 21, 14, 25, 5, 14, 5, 18, 33, 42, 44,
+    50, 57, 42, 41, 11, 15, -18, -7, -34, -15, -6, 8,
+    7, 1, 0, -4, 0, 11, 10, 7, 4, -25, -48, -32,
+    -36, -18, -10, 11, 29, 19, 17, -1, 4, -23, -16, -29,
+    -22, -33, -28, -44, -29, -39, -25, -14, 8, 14, 32, 44,
+    37, 30, 36, 40, 49, 36, 31, 30, 36, 29, 26, 20,
+    15, 9, -47, -11, 11, 38, 41, 63, 51, 22, 13, 3,
+    2, -43, -33, -55, -52, -54, -36, -23, 21, 16, -5, 0,
+    -11, -23, -22, -20, -13, -21, -10, -31, -11, -20, -10, 2,
+    7, -1, -29, -25, -54, -45, -42, -25, -15, -27, -13, -36,
+    -17, -13, -4, 4, 7, 8, 3, 14, -4, 0, -26, -12,
+    -8, 2, 5, -4, -9, -25, -8, -23, -18, -13, -34, -25,
+    -21, 2, 1, -14, 0, 18, 19, -17, -14, -17, -10, -15,
+    -13, -4, -16, -2, 7, 11, -23, -10, -16, -10, -14, -7,
+    -8, -10, -1, 4, 7, 4, 1, 7, 5, 4, 7, -1,
+    -2, -5, 4, -2, -3, -1, -1, 1, -1, 2, 2, -2,
+    -7, -8, -8, -6, -7, -4, -3, -1, -2, -2, -3, -1,
+    -3, -2, -2, -4, -4, -6, -4, -6, -9, -8, -9, -5,
+    -7, -6, -3, -5, -5, -10, -10, -10, -9, -9, -9, -9,
+    -9, -8, -9, -10, -10, -7, -9, -10, -7, -10, -6, -9,
+    -9, -8, -13, -12, -12, -15, -13, -12, -14, -13, -14, -14,
+    -17, -15, -16, -18, -15, -12, -14, -11, -12, -17, -14, -15,
+    -16, -14, -15, -15, -17, -15, -18, -15, -18, -17, -16, -14,
+    -20, -16, -21, -16, -21, -20, -22, -21, -22, -21, -21, -21,
+    -22, -21, -26, -24, -26, -22, -20, -26, -22, -17, -17, -20,
+    -19, -17, -19, -21, -28, -26, -29, -29, -29, -31, -28, -31,
+    -29, -28, -29, -30, -29, -28, -31, -26, -27, -36, -34, -28,
+    -30, -29, -30, -29, -30, -30, -30, -29, -28, -29, -29, -29,
+    -29, -31, -31, -31, -31, -32, -38, -36, -36, -33, -28, -24,
+    -22, -22, -25, -26, -27, -27, -27, -28, -28, -28, -29, -29,
+    -28, -28, -30, -30, -30, -31, -30, -30, -30, -31, -31, -30,
+    -30, -31, -31, -31, -30, -29, -28, -28, -29, -30, -30, -30,
+    -31, -31, -31, -31, -30, -31, -27, -28, -27, -27, -26, -26,
+    -29, -29, -29, -29, -28, -29, -29, -29, -29, -32, -33, -29,
+    -26, -27, -27, -28, -29, -29, -29, -29, -29, -31, -31, -32,
+    -31, -32, -33, -34, -32, -33, -33, -31, -32, -30, -31, -32,
+    -32, -36, -38, -38, -40, -38, -39, -36, -37, -36, -36, -36,
+    -35, -34, -38, -38, -38, -38, -38, -37, -42, -42, -42, -43,
+    -42, -42, -40, -38, -39, -41, -39, -40, -41, -40, -39, -38,
+    -36, -39, -39, -39, -40, -42, -43, -41
+};
+
+/* Roll (0.1 deg) every 20 ms from imu_223746.txt (2026-11-04), confirmed
+ * by the tester: pushed, one wheel slowly up the ramp and slowly back down.
+ * It ends about 1 deg off the starting level.
+ */
+static int16_t const g_real_ramp2_roll[] =
+{
+    3, 3, 4, 4, 3, 3, 3, 2, 2, 3, 3, 3,
+    5, 5, 5, 4, 4, 4, 5, 5, 4, 4, 4, 3,
+    3, 4, 4, 4, 4, 4, 7, 4, 3, 4, 0, 2,
+    -3, -2, -2, -1, 2, 2, 4, 5, 7, 11, 10, 8,
+    13, -12, -15, -11, -3, -18, -15, -28, -26, -22, -8, -7,
+    14, -8, 4, 14, 22, 27, 19, 25, -2, 0, -16, -7,
+    -17, -3, -12, -6, -7, -1, -8, -5, -16, -10, -15, -9,
+    -30, -22, -32, -22, -27, -14, -11, 0, 4, 9, 10, 22,
+    29, 29, 25, 27, 19, 20, 13, 7, 7, 6, 6, 6,
+    6, 3, 4, 3, 4, 2, 2, -2, -3, -3, -7, -2,
+    -2, 11, 7, 9, 3, -4, -6, -10, -7, -12, -5, -7,
+    -3, -9, -8, -7, -8, -5, -8, -4, -6, -3, -5, -3,
+    -6, -6, -5, -7, -4, -6, -4, -7, -6, -9, -10, -11,
+    -13, -9, -11, -9, -11, -11, -11, -12, -9, -14, -6, -12,
+    -6, -10, -13, -8, -10, -7, -11, -10, -8, -7, 0, -5,
+    -6, -7, -11, -6, -10, -9, -9, -15, -6, -10, -10, -10,
+    -16, -10, -13, -16, -15, -19, -15, -16, -19, -8, -13, -20,
+    -8, -5, -12, -12, -12, -16, -10, -16, -21, -16, -20, -15,
+    -18, -21, -24, -26, -22, -23, -26, -27, -29, -27, -28, -19,
+    -22, -24, -22, -26, -21, -25, -31, -24, -28, -29, -25, -31,
+    -22, -24, -25, -21, -29, -26, -26, -26, -27, -31, -27, -27,
+    -29, -27, -30, -25, -32, -24, -29, -25, -29, -34, -27, -32,
+    -29, -33, -39, -31, -36, -27, -31, -26, -31, -28, -32, -32,
+    -37, -38, -39, -39, -41, -41, -44, -48, -44, -44, -41, -42,
+    -42, -41, -41, -39, -40, -39, -38, -38, -45, -35, -37, -37,
+    -38, -37, -38, -38, -38, -38, -38, -38, -38, -37, -37, -38,
+    -37, -37, -37, -37, -37, -36, -36, -36, -35, -36, -36, -36,
+    -36, -36, -37, -37, -37, -37, -36, -36, -37, -39, -41, -39,
+    -38, -37, -36, -35, -37, -44, -39, -44, -46, -45, -44, -37,
+    -44, -35, -37, -43, -35, -33, -17, -25, -19, -32, -31, -47,
+    -47, -33, -40, -33, -41, -44, -40, -44, -45, -45, -35, -38,
+    -27, -34, -19, -31, -31, -35, -27, -33, -42, -50, -55, -49,
+    -45, -37, -38, -28, -32, -26, -27, -29, -30, -32, -28, -28,
+    -28, -29, -29, -27, -27, -25, -25, -27, -26, -25, -26, -25,
+    -23, -30, -19, -17, -21, -19, -25, -27, -24, -28, -22, -25,
+    -19, -25, -29, -28, -31, -33, -32, -27, -27, -19, -22, -17,
+    -18, -16, -18, -18, -22, -22, -21, -21, -17, -18, -16, -17,
+    -14, -18, -16, -23, -19, -21, -16, -14, -14, -13, -15, -14,
+    -15, -15, -16, -16, -20, -19, -21, -19, -19, -19, -19, -18,
+    -18, -15, -15, -12, -13, -10, -11, -10, -11, -9, -15, -10,
+    -9, -1, -8, -18, -5, -12, -18, -14, -16, 1, -6, -12,
+    -13, -18, -5, -11, -6, -5, -8, 1
+};
+
+/* Roll (0.1 deg) every 20 ms from imu_225805.txt (2026-11-04): the car's
+ * own test drive (100 mm/s, 354 mm) with the right wheel over the ramp. The
+ * car reported 11 mm and beeped after the wheel came down.
+ */
+static int16_t const g_drive_ramp_roll[] =
+{
+    -5, -5, -9, -24, -12, -7, -2, 1, -1, -1, -6, -6,
+    -7, -7, -4, -13, -13, -18, -10, -4, -5, 0, -1, 3,
+    3, 1, -6, 3, 5, 5, 0, -2, -12, -9, 1, 7,
+    12, 11, 13, 7, 4, 12, 5, 10, 12, 10, 7, 3,
+    0, 1, -2, -8, -13, -14, -9, -10, 0, 5, -4, -10,
+    -9, -6, 9, 11, 12, 7, 7, 5, 2, 3, 9, 4,
+    22, 3, -3, -8, -20, -26, -24, -16, -16, -7, -8, -5,
+    -13, -21, -27, -27, -22, -25, -15, -14, -19, -18, -22, -34,
+    -44, -38, -35, -36, -28, -30, -38, -37, -40, -44, -45, -33,
+    -32, -35, -43, -42, -41, -45, -42, -45, -46, -55, -55, -55,
+    -51, -52, -52, -48, -47, -50, -52, -55, -55, -44, -35, -31,
+    -33, -36, -31, -23, -20, -21, -22, -26, -31, -30, -20, -14,
+    -13, -12, -11, -5, -3, -3, -5, -12, -5, -5, -3, -8,
+    -12, -4, -1, -6, 14, 5, -10, -5, -1, 3, 12, 8,
+    5, -1, 1, 5, 10, 22, 27, 28, 21, 14, 12, 12,
+    4, -2, -5, -3, 2, 2, 1, 0, 1, 1, 1, 0,
+    0, 0, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 1, 2, 2, 2, 2, 2, 3, 3, 2,
+    2, 2, 2, 1, 1, 2, 2, 2, 2, 1, 2, 2,
+    2, 2, 2, 2, 1, 2, 2, 2, 2, 1, 1, 1,
+    1, 2, 2, 2, 2, 2, 2, 3, 3, 3, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 1, 1, 0, 0, 0, 0, 1, 1,
+    1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 3, 3,
+    2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3
+};
+
+/*!
+ * @brief One wheel over a side ramp (slope up, flat top, slope down), with
+ * a filtered roll like imu.c, sampled every 20 ms.
+ *
+ * @param[in]  height     Ramp height in mm.
+ * @param[in]  speed      mm/s (0 = pushed by hand, wheels not turning).
+ * @param[in]  noise_deg  Peak alternating roll noise (vibration).
+ * @param[in]  b_spin     true: the car is spinning (yaw gate closed).
+ * @param[out] p_last     The last result.
+ *
+ * @return The number of ramps reported.
+ */
+static int32_t
+host_side_ramp (float32_t height, float32_t speed, float32_t noise_deg,
+                bool b_spin, packed_hump_result_t * p_last)
+{
+    float32_t const track = 120.0f;
+    hump_lift_t     lift;
+    hump_steady_t   steady;
+    float32_t       roll   = 0.0f;
+    int32_t         events = 0;
+
+    hump_lift_init(&lift, 3.0f, 1.5f, 300u, 200u, 3.0f, 0.4f);
+    hump_steady_init(&steady, 15u, 10u);
+
+    for (uint32_t time_ms = 0u; time_ms <= 6000u; time_ms += 20u)
+    {
+        /* Ramp profile over time: 1 s flat, 0.5 s up, 0.5 s top, 0.5 s
+         * down, then flat.
+         */
+        float32_t secs    = time_ms / 1000.0f;
+        float32_t lift_mm = 0.0f;
+        float32_t raw;
+        float32_t mean;
+        float32_t shake;
+        packed_hump_result_t result;
+
+        if ((secs >= 1.0f) && (secs < 1.5f))
+        {
+            lift_mm = height * ((secs - 1.0f) / 0.5f);
+        }
+        else if ((secs >= 1.5f) && (secs < 2.0f))
+        {
+            lift_mm = height;
+        }
+        else if ((secs >= 2.0f) && (secs < 2.5f))
+        {
+            lift_mm = height * (1.0f - ((secs - 2.0f) / 0.5f));
+        }
+        else
+        {
+            /* Flat. */
+        }
+
+        raw   = (atanf(lift_mm / track) * RAD2DEG)
+                + ((0u == ((time_ms / 20u) % 2u)) ? noise_deg : -noise_deg);
+        roll  += 0.2f * (raw - roll);
+        mean   = hump_steady_update(&steady, roll, &shake);
+        result = hump_lift_update(&lift, hump_lift_mm(mean, track), roll,
+                                  (speed * time_ms) / 1000.0f, time_ms,
+                                  !b_spin, shake < 0.5f);
+
+        if (0u != result.f.valid)
+        {
+            events++;
+            *p_last = result;
+        }
+    }
+
+    return (events);
+}
+
+/*!
+ * @brief Replay a real roll recording (0.1 deg every 20 ms) through the
+ * one-wheel detector, as imu.c runs it.
+ *
+ * @param[in]  p_roll    The recording.
+ * @param[in]  count     Its length.
+ * @param[in]  level     Its roll on level ground (deg).
+ * @param[out] p_lift    The detector afterwards.
+ * @param[out] p_last    The last result.
+ *
+ * @return The number of ramps reported.
+ */
+static int32_t
+host_replay_ramp (int16_t const * p_roll, uint32_t count, float32_t level,
+                  hump_lift_t * p_lift, packed_hump_result_t * p_last)
+{
+    hump_steady_t steady;
+    int32_t       events = 0;
+
+    hump_lift_init(p_lift, 3.0f, 1.5f, 300u, 200u, 3.0f, 0.4f);
+    hump_steady_init(&steady, 15u, 10u);
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        float32_t            shake;
+        float32_t            roll = (p_roll[index] / 10.0f) - level;
+        float32_t            mean = hump_steady_update(&steady, roll, &shake);
+        packed_hump_result_t result;
+
+        result = hump_lift_update(p_lift, hump_lift_mm(mean, 120.0f), roll,
+                                  0.0f, index * 20u, true, shake < 0.5f);
+
+        if (0u != result.f.valid)
+        {
+            events++;
+            *p_last = result;
+        }
+    }
+
+    return (events);
+}
+
+/*!
+ * @brief Side ramp under one wheel: lift = track x tan|roll|.
+ */
+static void
+host_test_side_ramp (void)
+{
+    packed_hump_result_t result = { .raw = 0u };
+    hump_lift_t          lift;
+    int32_t              events = 0;
+
+    /* The geometry: 10 mm under one wheel of a 120 mm track. */
+    CHECK(fabsf(hump_lift_mm(atanf(10.0f / 120.0f) * RAD2DEG, 120.0f)
+                - 10.0f) < 0.01f);
+    CHECK(fabsf(hump_lift_mm(-atanf(10.0f / 120.0f) * RAD2DEG, 120.0f)
+                - 10.0f) < 0.01f);   /* Either wheel. */
+
+    CHECK(1 == host_side_ramp(10.0f, 100.0f, 0.0f, false, &result));
+    CHECK((1u == result.f.one_wheel) && (10u == result.f.peak_mm));
+    CHECK((result.f.length_4mm * 4u) >= 100u);
+    CHECK(1 == host_side_ramp(6.0f, 0.0f, 0.0f, false, &result));
+    CHECK(6u == result.f.peak_mm);        /* Pushed by hand: still read. */
+    CHECK(1 == host_side_ramp(8.0f, 100.0f, 0.3f, false, &result));
+    CHECK((result.f.peak_mm >= 8u) && (result.f.peak_mm <= 9u));
+    CHECK(0 == host_side_ramp(0.0f, 100.0f, 0.3f, false, &result));
+    CHECK(0 == host_side_ramp(2.0f, 100.0f, 0.0f, false, &result));
+    CHECK(0 == host_side_ramp(10.0f, 100.0f, 0.0f, true, &result));
+
+    /* A 60 ms jolt to 8 mm is not a ramp. */
+    hump_lift_init(&lift, 3.0f, 1.5f, 300u, 200u, 3.0f, 0.4f);
+
+    for (uint32_t time_ms = 0u; time_ms <= 2000u; time_ms += 20u)
+    {
+        float32_t jolt = ((time_ms >= 500u) && (time_ms < 560u)) ? 8.0f
+                                                                 : 0.0f;
+
+        if (0u != hump_lift_update(&lift, jolt, 0.0f, 0.0f, time_ms,
+                                   true, true).f.valid)
+        {
+            events++;
+        }
+    }
+
+    CHECK(0 == events);
+
+    /* Rocking by +-3 deg every sample is never steady: no ramp. */
+    CHECK(0 == host_side_ramp(0.0f, 100.0f, 3.0f, false, &result));
+    CHECK(0 == host_side_ramp(4.0f, 100.0f, 3.0f, false, &result));
+
+    /* The real hand-push recordings: no false ramp from the rocking, and
+     * the ramp itself reads about 9 mm (track 120 mm).
+     */
+    CHECK(0 == host_replay_ramp(g_real_ramp_roll,
+                                sizeof(g_real_ramp_roll)
+                                / sizeof(g_real_ramp_roll[0]), 0.3f, &lift,
+                                &result));
+    CHECK((lift.active) && (lift.peak_mm > 8.5f) && (lift.peak_mm < 10.5f));
+    CHECK(1 == host_replay_ramp(g_real_ramp2_roll,
+                                sizeof(g_real_ramp2_roll)
+                                / sizeof(g_real_ramp2_roll[0]), 0.3f, &lift,
+                                &result));
+    CHECK((result.f.peak_mm >= 9u) && (result.f.peak_mm <= 10u));
+    CHECK(1 == host_replay_ramp(g_drive_ramp_roll,
+                                sizeof(g_drive_ramp_roll)
+                                / sizeof(g_drive_ramp_roll[0]), 0.0f, &lift,
+                                &result));
+    CHECK((result.f.peak_mm >= 10u) && (result.f.peak_mm <= 12u));
 }
 
 /*!

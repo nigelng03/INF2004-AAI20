@@ -141,6 +141,27 @@
 #define HUMP_SETTLE_MM          60.0f
 #define HUMP_MIN_PEAK_MM        8u      /* Smaller ones are vibration.     */
 #define HUMP_MIN_LENGTH_MM      60u     /* (The IMU tilt is accel-only.)   */
+/* Side ramp under ONE wheel: the car rolls, lift = track x tan|roll|
+ * (2 rear wheels + front ball: exact whatever the ball distance). The
+ * thresholds are first guesses: TUNE from an imu capture over the ramp.
+ */
+#define HUMP_TRACK_MM           0.0f    /* MEASURE: tyre centre to tyre    */
+                                        /* centre. 0 = the motion track.   */
+#define HUMP_LIFT_START_MM      3.0f    /* Lift that starts an event.      */
+#define HUMP_LIFT_END_MM        1.5f    /* Below this the car is level.    */
+#define HUMP_LIFT_SETTLE_MS     300u    /* Level this long ends an event.  */
+#define HUMP_LIFT_MIN_MS        200u    /* Shorter events are jolts.       */
+#define HUMP_LIFT_MIN_PEAK_MM   3.0f
+#define HUMP_LIFT_END_FRACTION  0.4f    /* Or below 40 % of the peak.      */
+#define HUMP_MAX_YAW_DPS        60.0f   /* No new event while spinning.    */
+/* From 3 hand-push recordings (2026-11-04, ramp ~9 mm): pushes rocked the
+ * roll by up to 6 deg; a 0.3 s average plus "steady" (mean change between
+ * samples < 0.5 deg over 0.2 s) removed every false ramp and kept the
+ * real one (9.2-9.7 mm in all three).
+ */
+#define HUMP_LIFT_AVG_SAMPLES   15u     /* 15 x 20 ms = 0.3 s average.     */
+#define HUMP_SHAKE_SAMPLES      10u     /* Steadiness over 0.2 s.          */
+#define HUMP_STEADY_DEG         0.5f    /* TUNE from a recording driving.  */
 #define COLLISION_G             2.5f
 
 /* ------------------------------------------------- Buddy 5: obstacles */

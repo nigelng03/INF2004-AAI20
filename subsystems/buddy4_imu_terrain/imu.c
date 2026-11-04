@@ -1,6 +1,7 @@
 /** @file imu.c
  *
- * @brief Buddy 4: IMU detection, pitch, yaw rate, collisions and humps.
+ * @brief Buddy 4: IMU detection, pitch, roll, yaw rate, collisions, humps
+ * (pitch: under both wheels) and side ramps (roll: under one wheel).
  *
  * Register values are from the ST LSM303DLHC and LSM303D datasheets and the
  * InvenSense MPU-6000/6050 register map.
@@ -36,6 +37,10 @@
 #define HALF_DEG_PER_DEG   2.0f
 #define PITCH_FIELD_MIN    (-128)
 #define PITCH_FIELD_MAX    127
+#define TENTHS             10.0f
+#define TILT_FIELD_MIN     (-512)
+#define TILT_FIELD_MAX     511
+#define LIFT_FIELD_MAX     511
 #define YAW_FIELD_MIN      (-512)
 #define YAW_FIELD_MAX      511
 #define ACCEL_FIELD_MAX    127
@@ -52,6 +57,7 @@
 #define LSM303D_MAG_SCALE  0.000160f
 #define MPU_ACCEL_LSB_G    8192.0f   /* +-4 g.                          */
 #define IMU_STACK_WORDS    1024u
+#define IMU_LOG_SAMPLES    300u      /* 300 x 20 ms = 6 s.              */
 
 /* Which chip was found: 4 values -> 2 bits. */
 typedef enum
@@ -73,8 +79,12 @@ typedef struct
 typedef struct
 {
     hump_detector_t hump;
+    hump_lift_t     lift;
+    hump_steady_t   steady;
     float32_t       pitch;
     float32_t       offset;
+    float32_t       roll;
+    float32_t       roll_offset;
     float32_t       yaw_rate;
     float32_t       last_heading;
     float32_t       last_speed;      /* mm/s from the encoders.   */
@@ -84,6 +94,13 @@ typedef struct
 } imu_state_t;
 
 static volatile uint32_t g_status;           /* packed_imu_status_t.   */
+static volatile uint32_t g_tilt;             /* packed_imu_tilt_t.     */
+static volatile bool     gb_log_requested;
+static volatile uint32_t g_log_count;        /* Samples in the log.    */
+static uint32_t          g_log_tilt[IMU_LOG_SAMPLES];   /* Tilt words. */
+static int16_t           g_log_counts[IMU_LOG_SAMPLES]; /* Counts.     */
+static bool              gb_logging;         /* IMU task only.         */
+static int32_t           g_log_origin;       /* IMU task only.         */
 static volatile bool     gb_zero_requested;
 static imu_chip_t        g_chip;
 static uint8_t           g_address;
@@ -93,15 +110,18 @@ static bool      imu_read_sensors(float32_t * p_accel, float32_t * p_mag,
                                   bool * p_b_mag_ok);
 static float32_t imu_accel_pitch(float32_t const * p_accel,
                                  float32_t lin_accel_g);
+static float32_t imu_accel_roll(float32_t const * p_accel);
+static float32_t imu_track_mm(void);
 static float32_t imu_heading(float32_t const * p_mag);
 static void      imu_post(packed_event_type_t type, uint32_t payload);
 static int32_t   imu_to_i16(uint32_t low, uint32_t high);
 static void      imu_zero(imu_state_t * p_state, float32_t raw_pitch,
-                          TickType_t * p_last_wake);
+                          float32_t raw_roll, TickType_t * p_last_wake);
 static void      imu_process(imu_state_t * p_state,
                              float32_t const * p_accel,
                              float32_t const * p_mag, bool b_mag_ok,
-                             float32_t raw_pitch);
+                             float32_t raw_pitch, float32_t raw_roll);
+static void      imu_log_sample(uint32_t tilt_raw);
 static void      imu_task(void * p_arg);
 
 /*!
@@ -139,6 +159,19 @@ imu_get_status (void)
     status.raw = packed_read(&g_status);
 
     return (status);
+}
+
+/*!
+ * @brief The latest pitch, roll and one-wheel lift in tenths.
+ *
+ * @return The packed tilt (pitch and roll are two's complement fields).
+ */
+packed_imu_tilt_t
+imu_get_tilt (void)
+{
+    packed_imu_tilt_t tilt = { .raw = packed_read(&g_tilt) };
+
+    return (tilt);
 }
 
 /*!
@@ -358,6 +391,77 @@ imu_accel_pitch (float32_t const * p_accel, float32_t lin_accel_g)
 }
 
 /*!
+ * @brief Start recording the tilt for the next 6 s (the test drive calls
+ * this, so a run without USB can be read back afterwards).
+ */
+void
+imu_start_log (void)
+{
+    gb_log_requested = true;
+}
+
+/*!
+ * @brief Copy the last tilt recording.
+ *
+ * @param[out] p_tilt     packed_imu_tilt_t words, one per 20 ms.
+ * @param[out] p_counts   Wheel counts moved (average of both) per sample.
+ * @param[in]  max_count  Room in both arrays.
+ *
+ * @return The number of samples copied.
+ */
+uint32_t
+imu_get_log (uint32_t * p_tilt, int16_t * p_counts, uint32_t max_count)
+{
+    uint32_t count = g_log_count;
+
+    if (count > max_count)
+    {
+        count = max_count;
+    }
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        p_tilt[index]   = g_log_tilt[index];
+        p_counts[index] = g_log_counts[index];
+    }
+
+    return (count);
+}
+
+/*!
+ * @brief Sideways tilt from the accelerometer (sign: which wheel is up).
+ *
+ * @param[in] p_accel  3 acceleration values in g.
+ *
+ * @return Roll in degrees.
+ */
+static float32_t
+imu_accel_roll (float32_t const * p_accel)
+{
+    uint32_t side = AXES - IMU_FORWARD_AXIS - IMU_UP_AXIS; /* Third axis. */
+
+    return (atan2f(p_accel[side], p_accel[IMU_UP_AXIS] * IMU_UP_SIGN)
+            * RAD2DEG);
+}
+
+/*!
+ * @brief The wheel track used for the one-wheel lift.
+ *
+ * @return HUMP_TRACK_MM if set, otherwise the track width measured by the
+ *         motion calibration (DEFAULT_TRACK_WIDTH_MM until then).
+ */
+static float32_t
+imu_track_mm (void)
+{
+    float32_t mm_per_count;
+    float32_t track_mm;
+
+    motion_get_calibration(&mm_per_count, &track_mm);
+
+    return ((HUMP_TRACK_MM > 0.0f) ? HUMP_TRACK_MM : track_mm);
+}
+
+/*!
  * @brief Compass heading in the car's horizontal plane.
  *
  * @param[in] p_mag  3 compass values.
@@ -412,57 +516,79 @@ imu_to_i16 (uint32_t low, uint32_t high)
 }
 
 /*!
- * @brief Average 25 still samples as the new zero pitch.
+ * @brief Average 25 still samples as the new zero pitch and roll.
  *
  * @param[in,out] p_state      The filter state.
  * @param[in]     raw_pitch    Fallback if no sample could be read.
+ * @param[in]     raw_roll     Fallback if no sample could be read.
  * @param[out]    p_last_wake  Restarted, so the task does not "catch up".
  */
 static void
-imu_zero (imu_state_t * p_state, float32_t raw_pitch, TickType_t * p_last_wake)
+imu_zero (imu_state_t * p_state, float32_t raw_pitch, float32_t raw_roll,
+          TickType_t * p_last_wake)
 {
     float32_t accel[AXES];
     float32_t mag[AXES];
     bool      b_mag_ok;
-    float32_t sum   = 0.0f;
-    uint32_t  count = 0u;
+    float32_t sum      = 0.0f;
+    float32_t roll_sum = 0.0f;
+    uint32_t  count    = 0u;
 
     for (uint32_t sample = 0u; sample < ZERO_SAMPLES; sample++)
     {
         if (imu_read_sensors(accel, mag, &b_mag_ok))
         {
-            sum += imu_accel_pitch(accel, 0.0f);   /* Still: no correction. */
+            sum      += imu_accel_pitch(accel, 0.0f); /* Still: no fix. */
+            roll_sum += imu_accel_roll(accel);
             count++;
         }
 
         vTaskDelay(pdMS_TO_TICKS(IMU_PERIOD_MS));
     }
 
-    p_state->offset   = (0u != count) ? (sum / count) : raw_pitch;
-    p_state->pitch    = 0.0f;
+    p_state->offset      = (0u != count) ? (sum / count) : raw_pitch;
+    p_state->roll_offset = (0u != count) ? (roll_sum / count) : raw_roll;
+    p_state->pitch       = 0.0f;
+    p_state->roll        = 0.0f;
     gb_zero_requested = false;
     *p_last_wake      = xTaskGetTickCount();
 }
 
 /*!
- * @brief One normal sample: pitch, yaw rate, collision, hump, publish.
+ * @brief One normal sample: pitch, roll, yaw rate, collision, humps,
+ * publish.
  *
  * @param[in,out] p_state    The filter state.
  * @param[in]     p_accel    3 acceleration values in g.
  * @param[in]     p_mag      3 compass values.
  * @param[in]     b_mag_ok   true if the compass was read.
  * @param[in]     raw_pitch  Pitch from this sample, before zeroing.
+ * @param[in]     raw_roll   Roll from this sample, before zeroing.
  */
 static void
 imu_process (imu_state_t * p_state, float32_t const * p_accel,
-             float32_t const * p_mag, bool b_mag_ok, float32_t raw_pitch)
+             float32_t const * p_mag, bool b_mag_ok, float32_t raw_pitch,
+             float32_t raw_roll)
 {
     packed_imu_status_t  status = { .raw = 0u };
+    packed_imu_tilt_t    tilt   = { .raw = 0u };
     packed_hump_result_t hump;
     float32_t            g_total;
+    float32_t            lift_mm;
+    float32_t            shake;
+    bool                 b_steady;
+    /* Cast: tick count in ms (1 ms ticks); wraps after 49 days. */
+    uint32_t             now_ms = (uint32_t) (xTaskGetTickCount()
+                                              * portTICK_PERIOD_MS);
 
     p_state->pitch += IMU_PITCH_FILTER
                       * ((raw_pitch - p_state->offset) - p_state->pitch);
+    p_state->roll  += IMU_PITCH_FILTER
+                      * ((raw_roll - p_state->roll_offset) - p_state->roll);
+    lift_mm         = hump_lift_mm(hump_steady_update(&p_state->steady,
+                                                      p_state->roll, &shake),
+                                   imu_track_mm());
+    b_steady        = (shake < HUMP_STEADY_DEG);
 
     if (b_mag_ok)
     {
@@ -501,6 +627,16 @@ imu_process (imu_state_t * p_state, float32_t const * p_accel,
         imu_post(EVT_HUMP, hump.raw);    /* A real hump, not a blip. */
     }
 
+    hump = hump_lift_update(&p_state->lift, lift_mm, p_state->roll,
+                            motion_distance_mm(), now_ms,
+                            fabsf(p_state->yaw_rate) < HUMP_MAX_YAW_DPS,
+                            b_steady);
+
+    if (0u != hump.f.valid)
+    {
+        imu_post(EVT_HUMP, hump.raw);    /* A side ramp under one wheel. */
+    }
+
     /* Cast: rounded half degrees; clamped to the 8-bit field. */
     status.f.pitch_half_deg = packed_to_field(packed_clamp_i32(
         (int32_t) roundf(p_state->pitch * HALF_DEG_PER_DEG), PITCH_FIELD_MIN,
@@ -513,8 +649,58 @@ imu_process (imu_state_t * p_state, float32_t const * p_accel,
     status.f.accel_16th_g   = (uint32_t) packed_clamp_i32(
         (int32_t) roundf(g_total * SIXTEENTHS), 0, ACCEL_FIELD_MAX);
     status.f.available      = 1u;
-    status.f.on_ramp        = (fabsf(p_state->pitch) >= HUMP_START_DEG);
+    status.f.on_ramp        = (fabsf(p_state->pitch) >= HUMP_START_DEG)
+                              || (lift_mm >= HUMP_LIFT_START_MM);
     packed_publish(&g_status, status.raw);
+
+    /* Cast: rounded tenths of a degree; clamped to the 10-bit field. */
+    tilt.f.pitch_10th_deg = packed_to_field(packed_clamp_i32(
+        (int32_t) roundf(p_state->pitch * TENTHS), TILT_FIELD_MIN,
+        TILT_FIELD_MAX), IMU_TILT_BITS);
+    /* Cast: rounded tenths of a degree; clamped to the 10-bit field. */
+    tilt.f.roll_10th_deg  = packed_to_field(packed_clamp_i32(
+        (int32_t) roundf(p_state->roll * TENTHS), TILT_FIELD_MIN,
+        TILT_FIELD_MAX), IMU_TILT_BITS);
+    /* Casts: rounded tenths of a mm; clamped to the 9-bit field. */
+    tilt.f.lift_10th_mm   = (uint32_t) packed_clamp_i32(
+        (int32_t) roundf(lift_mm * TENTHS), 0, LIFT_FIELD_MAX);
+    tilt.f.steady         = b_steady ? 1u : 0u;
+    packed_publish(&g_tilt, tilt.raw);
+    imu_log_sample(tilt.raw);
+}
+
+/*!
+ * @brief Add one sample to the tilt recording, if one is running.
+ *
+ * @param[in] tilt_raw  The packed_imu_tilt_t word just published.
+ */
+static void
+imu_log_sample (uint32_t tilt_raw)
+{
+    int32_t left;
+    int32_t right;
+    int32_t moved;
+
+    motion_get_counts(&left, &right);
+
+    if (gb_log_requested)
+    {
+        gb_log_requested = false;
+        g_log_count      = 0u;
+        g_log_origin     = (left + right) / 2;
+        gb_logging       = true;
+    }
+
+    if (gb_logging)
+    {
+        moved = packed_clamp_i32(((left + right) / 2) - g_log_origin,
+                                 INT16_MIN, INT16_MAX);
+        g_log_tilt[g_log_count]   = tilt_raw;
+        /* Cast: clamped to the int16_t range just above. */
+        g_log_counts[g_log_count] = (int16_t) moved;
+        g_log_count++;           /* Readers only look below g_log_count. */
+        gb_logging = (g_log_count < IMU_LOG_SAMPLES);
+    }
 }
 
 /*!
@@ -527,7 +713,8 @@ imu_task (void * p_arg)
 {
     imu_state_t state =
     {
-        .pitch = 0.0f, .offset = 0.0f, .yaw_rate = 0.0f,
+        .pitch = 0.0f, .offset = 0.0f, .roll = 0.0f, .roll_offset = 0.0f,
+        .yaw_rate = 0.0f,
         .last_heading = 0.0f, .last_speed = 0.0f, .lin_accel = 0.0f,
         .have_heading = false, .failures = 0u
     };
@@ -535,6 +722,10 @@ imu_task (void * p_arg)
 
     (void) p_arg;
     hump_init(&state.hump, HUMP_START_DEG, HUMP_END_DEG, HUMP_SETTLE_MM);
+    hump_lift_init(&state.lift, HUMP_LIFT_START_MM, HUMP_LIFT_END_MM,
+                   HUMP_LIFT_SETTLE_MS, HUMP_LIFT_MIN_MS,
+                   HUMP_LIFT_MIN_PEAK_MM, HUMP_LIFT_END_FRACTION);
+    hump_steady_init(&state.steady, HUMP_LIFT_AVG_SAMPLES, HUMP_SHAKE_SAMPLES);
     last_wake         = xTaskGetTickCount();
     gb_zero_requested = true;
 
@@ -578,6 +769,7 @@ imu_task (void * p_arg)
             float32_t accel_mm_s2 = ((speed - state.last_speed) * MS_PER_S)
                                     / IMU_PERIOD_MS;
             float32_t raw_pitch;
+            float32_t raw_roll = imu_accel_roll(accel);
 
             state.failures = 0u;
             faults_clear(FAULT_IMU);
@@ -587,11 +779,12 @@ imu_task (void * p_arg)
 
             if (gb_zero_requested)
             {
-                imu_zero(&state, raw_pitch, &last_wake);
+                imu_zero(&state, raw_pitch, raw_roll, &last_wake);
             }
             else
             {
-                imu_process(&state, accel, mag, b_mag_ok, raw_pitch);
+                imu_process(&state, accel, mag, b_mag_ok, raw_pitch,
+                            raw_roll);
             }
         }
     }

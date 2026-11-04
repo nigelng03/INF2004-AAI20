@@ -303,7 +303,7 @@ telemetry_publish_frame (void)
                                                        IMU_PITCH_BITS);
     /* Casts: a 6-bit symbol and an 8-bit height fit uint8_t. */
     frame.barcode_symbol = (uint8_t) controller.f.last_barcode;
-    frame.hump_peak_mm   = (uint8_t) controller.f.last_hump_mm;
+    frame.hump_peak_mm   = (uint8_t) controller.f.max_hump_mm;
     frame_pack_telemetry(&frame, buf);
     telemetry_publish(TOPIC_BASE "/t", buf, sizeof(buf));
 }

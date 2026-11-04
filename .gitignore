@@ -58,3 +58,5 @@ __pycache__/
 # Barcode/sensor logs saved by tools/console.py (capture / dump modes)
 capture_*.txt
 dump_*.txt
+# IMU tilt logs saved by tools/console.py (imu mode)
+imu_*.txt

@@ -1,5 +1,55 @@
 # Logbook
 
+## 2026-11-04 — Side ramp read while driving
+
+Test drive (GP20 + GP21, 100 mm/s, 1114 counts = 354 mm, no USB), right wheel over
+the team's ramp, read back with `console.py imulog`: **11 mm** (10.7 mm before
+rounding), one beep after the wheel came down, no false ramp. On the flat the motors
+shake the lift reading to at most 1.6 mm (start is 3 mm); coming off the ramp and
+stopping rocked it to 2.5 mm. The wheel was on the ramp from about 1.7 s to 3.1 s
+(~140 mm). The roll stayed "steady" on the ramp, so the gate does not block a real
+ramp while driving. Hand pushes read 9.2-9.7 mm for the same ramp; both use the
+120 mm default track. The drive is a host test (124 checks). Still to do: measure the
+real track width and the ramp height, then a run on the track (GP20).
+
+## 2026-11-04 — Side ramp: first recordings (hand pushes)
+
+Three `console.py imu` recordings, one wheel pushed slowly up the team's small ramp
+(wheels not turning, so the car slides). Level roll +0.3 deg. In each one the first
+~4 s rock the car by up to +-6 deg from sample to sample (the push), then the roll
+moves smoothly to about -4 deg and stays there (the wheel on top). The three HUMP
+reports (13, 7, 7 mm) all came from the rocking; the real ramp never ended inside
+the 10 s. With the 120 mm default track the ramp reads 9.1-9.7 mm in all three.
+Fix: the lift now uses the roll averaged over 0.3 s, and a ramp only starts (and its
+peak only grows) while the roll is steady (mean change between samples < 0.5 deg
+over 0.2 s). Replayed on the recordings: no false ramp, the real one 9.2-9.7 mm.
+The tester confirmed imu_223746 was a full pass (push, slowly up, slowly down). It
+ends about 1 deg off the starting level, so the lift never got below 1.5 mm and the
+ramp was never reported. A ramp now also ends below 40 % of its own peak, and a new
+one can only start after the lift has dropped below 3 mm again (no tail "second
+ramp"). Replayed: 223746 gives exactly one ramp, 9.4 mm; the other two stay on top
+(no report, 9.2 / 9.7 mm so far). Both recordings are host tests (122 checks). The
+IMU capture is now up to 15 s (`console.py imu` = 3 s, `imu 8` = 8 s; the PC
+sends `x` to stop it). The USB cable is too short for a test drive, so the IMU task
+now records 6 s of tilt from the start of every test drive (GP20 + GP21), and
+`console.py imulog` (console `j`) reads it back afterwards with the drive's highest
+ramp; the test drive also resets the highest ramp. Still to do: a recording with the car driving itself over
+the ramp, and the real track width.
+
+## 2026-11-04 — Side ramp height (one wheel)
+
+Team note: the ramp is beside the line, so only one wheel climbs it. The old hump
+detector used the pitch only and would miss it. With this car's layout (2 rear wheels,
+front ball) lifting one wheel by h rolls the car so that h = track x tan|roll|, exactly
+(checked numerically: 3/5/10/20 mm give 3.0/5.0/10.0/20.1 mm; the ball distance
+cancels out). The IMU task now also computes the roll (third accelerometer axis, zeroed
+with the pitch), the lift every 20 ms, and a timed one-wheel event (start 3 mm, level
+below 1.5 mm for 300 ms, at least 200 ms long, no new event while the compass yaw rate
+is above 60 deg/s). It works when pushed by hand. EVT_HUMP carries a one_wheel bit; the
+controller keeps the highest peak of the run (reset at GP20 start) and reports it in
+the status and MQTT telemetry. New console `i` / `console.py imu` capture. 116 host
+checks. Not yet tried on the car; the track width is still the 120 mm default.
+
 ## 2026-11-04 — First barcode read on the car
 
 Barcode test drive (GP20 + GP21) over the short track sheet: the car read **`Y`** by

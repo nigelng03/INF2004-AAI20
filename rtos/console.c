@@ -12,6 +12,10 @@
  *      Without USB: press GP20 and GP21 together, then let go.
  *   c  record the 3 IR sensors every 4 ms for 8 s and print the samples
  *      (tools/console.py capture saves them to a file)
+ *   i  print the IMU tilt every 20 ms (pitch, roll, one-wheel lift) for up
+ *      to 15 s; 'x' stops it early (tools/console.py imu saves them)
+ *   j  the tilt recorded during the last test drive (6 s from its start;
+ *      tools/console.py imulog saves it)
  *   h  help
  */
 
@@ -41,6 +45,9 @@
 #define TIME_BIN_MS         12.0f   /* barcode.c time fallback bin. */
 #define CAPTURE_SAMPLES     2000u   /* 2000 x 4 ms = 8 s. */
 #define CAPTURE_PERIOD_MS   4u
+#define IMU_CAPTURE_SAMPLES 750u    /* 750 x 20 ms = 15 s at most. */
+#define IMU_LOG_MAX         300u    /* imu.c's test drive recording. */
+#define IMU_STOP_KEY        'x'
 
 static char const * const g_state_names[STATE_COUNT] =
 {
@@ -52,11 +59,18 @@ static char const * const g_fault_names[FAULT_BITS] =
     "WIFI_LOST", "MQTT_LOST", "LINE_LOST", "OFF_TRACK"
 };
 
+static uint32_t g_log_tilt[IMU_LOG_MAX];   /* Copy for 'j'. */
+static int16_t  g_log_counts[IMU_LOG_MAX];
+
 static void console_print_status(void);
 static void console_save_now(void);
 static void console_print_barcode(void);
 static void console_dump_barcode(void);
 static void console_capture(void);
+static void console_capture_imu(void);
+static void console_print_imu_row(uint32_t elapsed, packed_imu_tilt_t tilt,
+                                  int32_t counts);
+static void console_print_imu_log(void);
 static void console_task(void * p_arg);
 
 /* IR recording for 'c' (only the console task uses it). */
@@ -95,7 +109,7 @@ console_print_status (void)
     uint32_t                   reason     = controller.f.stop_reason;
     uint32_t                   pending    = controller.f.pending_nav;
     uint32_t                   barcode    = controller.f.last_barcode;
-    uint32_t                   hump_mm    = controller.f.last_hump_mm;
+    uint32_t                   hump_mm    = controller.f.max_hump_mm;
     uint32_t                   stall_l    = motion.f.left_stall;
     uint32_t                   stall_r    = motion.f.right_stall;
     uint32_t                   edge       = line.f.edge;
@@ -111,6 +125,7 @@ console_print_status (void)
     float32_t                  pitch      = packed_sign_extend(
         imu.f.pitch_half_deg, IMU_PITCH_BITS) / HALF_DEGREES;
     float32_t                  accel      = imu.f.accel_16th_g / SIXTEENTHS;
+    packed_imu_tilt_t          tilt       = imu_get_tilt();
     char                       symbol     = '-';
     storage_calibration_t      stored;
     line_logic_calib_t         line_cal;
@@ -132,7 +147,7 @@ console_print_status (void)
     }
 
     printf("STATUS state=%s stop_reason=%" PRIu32 " pending_nav=%" PRIu32
-           " last_barcode=%c last_hump=%" PRIu32 "mm\n",
+           " last_barcode=%c highest_hump=%" PRIu32 "mm\n",
            (state < STATE_COUNT) ? g_state_names[state] : "?", reason,
            pending, symbol, hump_mm);
     printf("  faults=0x%02x", faults);
@@ -163,6 +178,15 @@ console_print_status (void)
            " dps |a| %.2f g on_ramp %" PRIu32 "\n", available, pitch,
            packed_sign_extend(imu.f.yaw_rate_dps, IMU_YAW_BITS), accel,
            on_ramp);
+    printf("  tilt: pitch %.1f roll %.1f deg, one-wheel lift %.1f mm"
+           " (track %.1f mm, %s)\n",
+           packed_sign_extend(tilt.f.pitch_10th_deg, IMU_TILT_BITS) / TENTHS,
+           packed_sign_extend(tilt.f.roll_10th_deg, IMU_TILT_BITS) / TENTHS,
+           tilt.f.lift_10th_mm / TENTHS,  /* lift: 0..511 tenths. */
+           (HUMP_TRACK_MM > 0.0f) ? HUMP_TRACK_MM : track_mm,
+           (HUMP_TRACK_MM > 0.0f) ? "HUMP_TRACK_MM in config.h"
+           : (motion_is_calibrated() ? "measured by the motion calibration"
+                                     : "DEFAULT, not measured"));
     b_stored = storage_load(&stored);
     printf("  flash: %s", b_stored ? "calibration stored" : "nothing stored");
 
@@ -333,6 +357,88 @@ console_capture (void)
 }
 
 /*!
+ * @brief Print the IMU tilt every IMU_PERIOD_MS for 15 s (live, no buffer).
+ *
+ * Columns: ms, pitch and roll in 0.1 deg, one-wheel lift in 0.1 mm (from
+ * the averaged roll), wheel counts moved (average of both), steady 0/1.
+ */
+static void
+console_capture_imu (void)
+{
+    TickType_t       wake  = xTaskGetTickCount();
+    TickType_t const start = wake;
+    int32_t          left;
+    int32_t          right;
+    int32_t          origin;
+    uint32_t         index  = 0u;
+    bool             b_stop = false;
+
+    motion_get_counts(&left, &right);
+    origin = (left + right) / 2;
+
+    printf("IMU CAPTURE ms pitch_x10 roll_x10 lift_x10mm counts steady\n");
+
+    while ((index < IMU_CAPTURE_SAMPLES) && (!b_stop))
+    {
+        uint32_t elapsed = xTaskGetTickCount() - start;  /* ms. */
+
+        motion_get_counts(&left, &right);
+        console_print_imu_row(elapsed, imu_get_tilt(),
+                              ((left + right) / 2) - origin);
+        b_stop = (IMU_STOP_KEY == getchar_timeout_us(0u));  /* From the PC. */
+        index++;
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(IMU_PERIOD_MS));
+    }
+
+    printf("IMU CAPTURE END\n");
+}
+
+/*!
+ * @brief Print one IMU capture row (the 6 columns console.py reads).
+ *
+ * @param[in] elapsed  ms since the start.
+ * @param[in] tilt     The tilt sample.
+ * @param[in] counts   Wheel counts moved.
+ */
+static void
+console_print_imu_row (uint32_t elapsed, packed_imu_tilt_t tilt,
+                       int32_t counts)
+{
+    uint32_t lift   = tilt.f.lift_10th_mm;  /* Copied for PRIu32. */
+    uint32_t steady = tilt.f.steady;
+
+    printf("%" PRIu32 " %" PRId32 " %" PRId32 " %" PRIu32 " %" PRId32
+           " %" PRIu32 "\n", elapsed,
+           packed_sign_extend(tilt.f.pitch_10th_deg, IMU_TILT_BITS),
+           packed_sign_extend(tilt.f.roll_10th_deg, IMU_TILT_BITS),
+           lift, counts, steady);
+}
+
+/*!
+ * @brief Print the tilt recorded during the last test drive.
+ */
+static void
+console_print_imu_log (void)
+{
+    uint32_t count   = imu_get_log(g_log_tilt, g_log_counts, IMU_LOG_MAX);
+    uint32_t highest = controller_get_status().f.max_hump_mm;
+
+    printf("IMU LOG %" PRIu32 " samples from the last test drive\n", count);
+    printf("IMU CAPTURE ms pitch_x10 roll_x10 lift_x10mm counts steady\n");
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        packed_imu_tilt_t tilt = { .raw = g_log_tilt[index] };
+
+        console_print_imu_row(index * IMU_PERIOD_MS, tilt,
+                              g_log_counts[index]);
+    }
+
+    printf("RAMP highest this drive: %" PRIu32 " mm\n", highest);
+    printf("IMU CAPTURE END\n");
+}
+
+/*!
  * @brief The console task: poll USB for a command letter.
  *
  * @param[in] p_arg  Unused.
@@ -370,6 +476,14 @@ console_task (void * p_arg)
         {
             console_capture();
         }
+        else if ('i' == key)
+        {
+            console_capture_imu();
+        }
+        else if ('j' == key)
+        {
+            console_print_imu_log();
+        }
         else if ('d' == key)
         {
             console_dump_barcode();
@@ -386,6 +500,8 @@ console_task (void * p_arg)
             printf("console: s = status, r = raw IR values, "
                    "w = save calibrations to flash, b = last barcode, "
                    "d = its readings, c = record the IR sensors for 8 s, "
+                   "i = print the IMU tilt (x stops it), "
+                   "j = tilt from the last test drive, "
                    "t = barcode test drive (moves the car!)\n");
         }
         else

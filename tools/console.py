@@ -14,6 +14,14 @@
   python tools/console.py capture  record the 3 IR sensors and the wheel
                                    counts for 8 s (every 4 ms) and save them
                                    to capture_<time>.txt
+  python tools/console.py imu      record the IMU tilt for 3 s (every 20 ms):
+                                   pitch, roll and one-wheel lift, shown live
+                                   and saved to imu_<time>.txt. Roll one wheel
+                                   over the ramp while it records.
+  python tools/console.py imu 8    the same for 8 s (up to 15)
+  python tools/console.py imulog   save the tilt the car recorded during its
+                                   last test drive (GP20 + GP21, no USB
+                                   needed during the drive) to imu_<time>.txt
 """
 import sys
 import time
@@ -60,6 +68,83 @@ def capture(s):
     print(f"  outer min {min(outer)} max {max(outer)}")
 
 
+def imu_read(s, seconds, live):
+    """Collect IMU capture rows until IMU CAPTURE END.
+
+    seconds: send 'x' (stop) after this long; None = never (a log dump).
+    """
+    rows, other, text = [], [], ""
+    started = time.time()
+    deadline = started + 40
+    stopped = seconds is None
+    shown = 0
+    while time.time() < deadline:
+        if not stopped and time.time() - started >= seconds:
+            s.write(b"x")
+            stopped = True
+        text += s.read(4096).decode(errors="replace")
+        lines = text.split("\n")
+        text = lines.pop()                    # keep a half-received line
+        done = False
+        for line in lines:
+            line = line.strip()
+            parts = line.split()
+            if len(parts) == 6 and all(p.lstrip("-").isdigit() for p in parts):
+                rows.append([int(p) for p in parts])
+                if live and len(rows) - shown >= 10:   # every 0.2 s
+                    shown = len(rows)
+                    ms, pitch, roll, lift, _, steady = rows[-1]
+                    print(f"  {ms / 1000:4.1f} s  roll {roll / 10:5.1f} deg"
+                          f"  lift {lift / 10:5.1f} mm"
+                          f"{'' if steady else '  (shaking)'}", flush=True)
+            elif "IMU CAPTURE END" in line:
+                done = True
+            elif line and not line.startswith("IMU "):
+                other.append(line)
+                print("  car: " + line, flush=True)
+        if done:
+            break
+    return rows, other
+
+
+def imu_save(rows, other):
+    if not rows:
+        print("no samples received - is the new firmware on the car?")
+        return
+    name = time.strftime("imu_%H%M%S.txt")
+    with open(name, "w") as f:
+        f.write("ms pitch_x10 roll_x10 lift_x10mm counts steady\n")
+        for r in rows:
+            f.write(" ".join(str(v) for v in r) + "\n")
+        for line in other:
+            f.write("# " + line + "\n")
+    lifts = [r[3] for r in rows]
+    print(f"saved {len(rows)} samples to {name}")
+    print(f"  highest lift {max(lifts) / 10:.1f} mm, "
+          f"lowest {min(lifts) / 10:.1f} mm, "
+          f"wheels moved {rows[-1][4]} counts")
+
+
+def imu_capture(s, seconds):
+    """Record the IMU tilt live for some seconds and save it to a file."""
+    print(f"Recording for {seconds} s - roll ONE wheel over the ramp NOW",
+          flush=True)
+    s.reset_input_buffer()
+    s.write(b"i")
+    imu_save(*imu_read(s, seconds, True))
+
+
+def imu_log(s):
+    """Save the tilt the car recorded during its last test drive."""
+    s.reset_input_buffer()
+    s.write(b"j")
+    rows, other = imu_read(s, None, False)
+    if not rows:
+        print("no test drive recorded since the car was switched on")
+        return
+    imu_save(rows, other)
+
+
 def dump(s):
     """Save the last barcode capture's readings to a text file."""
     s.reset_input_buffer()
@@ -98,12 +183,26 @@ def main(cmds):
         s.dtr = True
         time.sleep(0.5)
         s.reset_input_buffer()
-        for c in cmds:
+        skip = False
+        for i, c in enumerate(cmds):
+            if skip:                          # the seconds after "imu"
+                skip = False
+                continue
             if c == "capture":
                 capture(s)
                 continue
             if c == "dump":
                 dump(s)
+                continue
+            if c == "imu":
+                seconds = 3
+                if i + 1 < len(cmds) and cmds[i + 1].isdigit():
+                    seconds = int(cmds[i + 1])
+                    skip = True
+                imu_capture(s, seconds)
+                continue
+            if c == "imulog":
+                imu_log(s)
                 continue
             if c == "watch":
                 print("watching the car's messages - press Ctrl+C to stop")

@@ -4,7 +4,8 @@
  *
  * Chips detected automatically: LSM303DLHC (accel 0x19 + compass 0x1E; the
  * car's module), LSM303D (0x1D/0x1E, ID 0x49), MPU6050 (0x68/0x69).
- * Publishes a packed IMU status; posts EVT_HUMP / EVT_COLLISION events.
+ * Publishes a packed IMU status and tilt; posts EVT_HUMP (humps under both
+ * wheels and side ramps under one) and EVT_COLLISION events.
  */
 
 #ifndef IMU_H
@@ -15,6 +16,10 @@
 void                imu_init(void);
 void                imu_start_task(void);
 packed_imu_status_t imu_get_status(void);
+packed_imu_tilt_t   imu_get_tilt(void);
+void                imu_start_log(void);
+uint32_t            imu_get_log(uint32_t * p_tilt, int16_t * p_counts,
+                                uint32_t max_count);
 void                imu_request_zero(void);
 
 #endif /* IMU_H */

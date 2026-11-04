@@ -75,7 +75,7 @@ typedef struct
     packed_stop_reason_t   reason;
     packed_nav_cmd_t       pending;
     uint8_t                last_barcode;   /* Code 39 index, 63 = none. */
-    uint8_t                last_hump_mm;
+    uint8_t                max_hump_mm;   /* Highest this run. */
     bool                   obstacle_paused;
     bool                   crossing;
     bool                   remote_stop;
@@ -284,7 +284,7 @@ controller_publish_status (void)
     status.f.stop_reason    = g_ctrl.reason;
     status.f.pending_nav    = g_ctrl.pending;
     status.f.last_barcode   = g_ctrl.last_barcode;
-    status.f.last_hump_mm   = g_ctrl.last_hump_mm;
+    status.f.max_hump_mm    = g_ctrl.max_hump_mm;
     status.f.obstacle_pause = g_ctrl.obstacle_paused;
     status.f.crossing_hold  = g_ctrl.crossing;
     packed_publish(&g_status, status.raw);
@@ -854,6 +854,8 @@ controller_test_drive (void)
     ui_show(UI_CYAN);
     ui_beep(3u, 120u, 1800u);
     vTaskDelay(pdMS_TO_TICKS(START_DELAY_MS));
+    g_ctrl.max_hump_mm = 0u;          /* Report only this drive's ramps. */
+    imu_start_log();                  /* Read back later: console 'j'. */
     b_done = motion_drive_distance(BARCODE_TEST_MM, BARCODE_TEST_SPEED_MM_S,
                                    controller_abort_requested);
     motion_stop();
@@ -895,6 +897,7 @@ controller_start (void)
     g_ctrl.last_error      = 0.0f;
     g_ctrl.crossing        = false;
     g_ctrl.obstacle_paused = false;
+    g_ctrl.max_hump_mm     = 0u;      /* A new run. */
     controller_set_state(STATE_FOLLOW, STOP_NONE);
 }
 
@@ -1052,14 +1055,35 @@ controller_handle_event (packed_controller_event_t event)
             packed_hump_result_t hump      = { .raw = event.f.payload };
             uint32_t             peak_mm   = hump.f.peak_mm;
             uint32_t             length_mm = hump.f.length_4mm * 4u;
-            uint32_t             pitch     = hump.f.max_pitch;
+            uint32_t             tilt      = hump.f.max_tilt;
+            uint32_t             highest;
 
-            /* Cast: peak_mm is an 8-bit field. */
-            g_ctrl.last_hump_mm = (uint8_t) peak_mm;
-            printf("HUMP peak %" PRIu32 " mm, length %" PRIu32
-                   " mm, max pitch %" PRIu32 " deg\n",
-                   peak_mm, length_mm, pitch);
-            ui_beep(2u, 60u, 3000u);
+            if (peak_mm > g_ctrl.max_hump_mm)
+            {
+                /* Cast: peak_mm is an 8-bit field. */
+                g_ctrl.max_hump_mm = (uint8_t) peak_mm;
+            }
+
+            highest = g_ctrl.max_hump_mm;
+
+            printf("HUMP %s peak %" PRIu32 " mm, length %" PRIu32
+                   " mm, max %s %" PRIu32 " deg, highest this run %" PRIu32
+                   " mm\n",
+                   (0u != hump.f.one_wheel) ? "(one wheel, side ramp)"
+                                            : "(both wheels)",
+                   peak_mm, length_mm,
+                   (0u != hump.f.one_wheel) ? "roll" : "pitch", tilt,
+                   highest);
+            controller_publish_status();
+
+            if (STATE_IDLE == g_ctrl.state)
+            {
+                ui_beep(1u, 300u, 2000u);    /* Hand test: easy to hear.  */
+            }
+            else
+            {
+                ui_beep(2u, 60u, 3000u);     /* Short: the car is moving. */
+            }
         }
         break;
 

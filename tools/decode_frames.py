@@ -54,7 +54,7 @@ def telemetry(data):
     t["pitch_deg"] = b.get(8, True) / 2
     s = b.get(6)
     t["last_barcode"] = CODE39[s] if s < len(CODE39) else None
-    t["last_hump_mm"] = b.get(8)
+    t["highest_hump_mm"] = b.get(8)
     return t
 
 
@@ -75,7 +75,8 @@ def event(data):
                  command=name(NAVS, (payload >> 20) & 7))
     elif kind == 2:                                 # hump_result_t
         e.update(peak_mm=payload & 0xFF, length_mm=((payload >> 8) & 0xFF) * 4,
-                 max_pitch_deg=(payload >> 16) & 0x3F)
+                 max_tilt_deg=(payload >> 16) & 0x3F,
+                 one_wheel=bool((payload >> 23) & 1))
     return e
 
 

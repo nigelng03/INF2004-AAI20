@@ -39,6 +39,15 @@ Buddy 5 demo metrics (A grade): 100 % obstacle detection, width error <= 10 %,
   B = right, C = straight, D = U-turn), set in `config/config.h` (`BARCODE_LETTER_*`);
   every other letter (for example `Y`) is reported but does not steer.
 
+## Humps / side ramps
+- Write-up: detect humps **using IMU data**, estimate their height **using IMU data**,
+  and **report the highest hump peak** of the run. Buddy 4 also lists tilt detection
+  and "climbing / descending hump" motion events.
+- Team note (2026-11-04): the ramp sits **beside** the line, so only **one wheel**
+  goes over it. The car (2 rear wheels + front ball) then rolls rather than pitches:
+  lift = track x tan|roll| (exact for this layout, whatever the ball distance).
+  Humps under both wheels are still measured from the pitch.
+
 ## Change requirement: Minimum-Bit Data Representation
 - Every application field uses only the bits its valid range needs (C bit-fields or
   masks/shifts). Examples: a 1..5 value = 3 bits; up to 8 states = 3 bits.

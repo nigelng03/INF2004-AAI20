@@ -259,9 +259,10 @@ typedef union
 _Static_assert(4u == sizeof(packed_obstacle_profile_t),
                "obstacle profile is one word");
 
-/* Hump measurement (IMU task -> controller). 23 bits used.
+/* Hump measurement (IMU task -> controller). 24 bits used.
  * Peak height 0..255 mm -> 8 bits; length 0..1020 mm in 4 mm steps -> 8 bits;
- * max pitch 0..63 deg -> 6 bits.
+ * max tilt 0..63 deg -> 6 bits; one_wheel = 1 for a side ramp under one
+ * wheel (measured from the roll), 0 for a hump under both (from the pitch).
  */
 typedef union
 {
@@ -269,9 +270,10 @@ typedef union
     {
         uint32_t peak_mm    : 8;
         uint32_t length_4mm : 8;
-        uint32_t max_pitch  : 6;
+        uint32_t max_tilt   : 6;
         uint32_t valid      : 1;
-        uint32_t reserved   : 9;
+        uint32_t one_wheel  : 1;
+        uint32_t reserved   : 8;
     } f;
     uint32_t raw;
 } packed_hump_result_t;
@@ -296,6 +298,28 @@ typedef union
     uint32_t raw;
 } packed_imu_status_t;
 _Static_assert(4u == sizeof(packed_imu_status_t), "imu status is one word");
+
+/* IMU tilt detail (IMU task -> console / tests). 30 bits used.
+ * Pitch and roll -51.2..+51.1 deg in 0.1-deg steps -> 10 bits two's
+ * complement each. One-wheel lift (track x tan|averaged roll|) 0..51.1 mm
+ * in 0.1 mm -> 9 bits. steady = 1 bit (roll not shaking).
+ */
+#define IMU_TILT_BITS         10u
+#define IMU_LIFT_BITS          9u
+
+typedef union
+{
+    struct
+    {
+        uint32_t pitch_10th_deg : IMU_TILT_BITS;
+        uint32_t roll_10th_deg  : IMU_TILT_BITS;
+        uint32_t lift_10th_mm   : IMU_LIFT_BITS;
+        uint32_t steady         : 1;
+        uint32_t reserved       : 2;
+    } f;
+    uint32_t raw;
+} packed_imu_tilt_t;
+_Static_assert(4u == sizeof(packed_imu_tilt_t), "imu tilt is one word");
 
 /* Controller event message (any task or ISR -> controller queue). 32 bits.
  * 4-bit event type + 28-bit payload (holds any packed record's low bits).
@@ -330,8 +354,8 @@ _Static_assert(4u == sizeof(packed_controller_event_t),
                "controller event is one word");
 
 /* Controller status (controller task -> telemetry). 25 bits used.
- * Last barcode symbol: Code 39 index 0..43, 63 = none -> 6 bits. Last hump
- * height 0..255 mm -> 8 bits.
+ * Last barcode symbol: Code 39 index 0..43, 63 = none -> 6 bits. Highest hump
+ * of the run 0..255 mm -> 8 bits.
  */
 typedef union
 {
@@ -341,7 +365,7 @@ typedef union
         uint32_t stop_reason    : STOP_BITS;
         uint32_t pending_nav    : NAV_BITS;
         uint32_t last_barcode   : 6;
-        uint32_t last_hump_mm   : 8;
+        uint32_t max_hump_mm    : 8;  /* Highest this run. */
         uint32_t obstacle_pause : 1;
         uint32_t crossing_hold  : 1;
         uint32_t reserved       : 7;

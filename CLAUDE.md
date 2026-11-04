@@ -2,7 +2,8 @@
 
 INF2004 Autonomous Robotic Car (team AAI20). Firmware for a **Cytron ROBO PICO +
 Raspberry Pi Pico WH (RP2040)** in **C (Pico SDK 2.x) + FreeRTOS** (single core).
-Branch `feature/freertos-firmware`: a complete, working implementation of all five
+Branch `darius-robocar` (the team's working branch from 2026-11-04; it started from
+`feature/freertos-firmware`): a complete, working implementation of all five
 Buddy subsystems + the vehicle controller, tested on the team's real car.
 Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
 `hardware.md`, `requirements.md`, `tuning_history.md`.
@@ -14,7 +15,7 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
 2. Clone, then fetch the FreeRTOS submodule (`lib/FreeRTOS-Kernel`), tested on Windows:
    ```sh
    git config --global core.longpaths true   # Windows only, once: FreeRTOS has paths > 260 chars
-   git clone -b feature/freertos-firmware https://github.com/nigelng03/INF2004-AAI20.git
+   git clone -b darius-robocar https://github.com/nigelng03/INF2004-AAI20.git
    cd INF2004-AAI20
    git submodule update --init               # NOT --recursive / --recurse-submodules
    ```
@@ -27,7 +28,7 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
 4. Flash (car on USB): `sh tools/build.sh flash`. If the Pico runs something without
    USB reset support, hold BOOTSEL while plugging in and copy the .uf2 to the RPI-RP2 drive.
 5. PC unit tests (no hardware; needs any gcc, e.g. MSYS2 on Windows):
-   `sh tests/host/run_host_tests.sh`, which must print `0 failed` (93 checks) and
+   `sh tests/host/run_host_tests.sh`, which must print `0 failed` (124 checks) and
    `0 finding(s)` from the BARR-C scan (`tools/barr_check.py`, needs Python 3).
 6. Python tools (optional): `python -m pip install --user pyserial paho-mqtt amqtt`
    - `python tools/console.py s`: status snapshot from the running car over USB
@@ -40,6 +41,11 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
      the wheels turn, so it reads by wheel distance like on the track. (Hand pushes
      slide on the gearboxes, so they only read when very even.)
    - `python tools/console.py watch`: stream everything the car prints until Ctrl+C.
+   - `python tools/console.py imu` (or `imu 8` for 8 s): 3 s of pitch, roll and
+     one-wheel lift (every 20 ms), shown live and saved to `imu_<time>.txt`.
+   - `python tools/console.py imulog`: the 6 s of tilt the car recorded during its last
+     test drive (GP20 + GP21, no USB needed while it drives), saved the same way.
+     The car also prints `HUMP (one wheel, side ramp) peak N mm ...` when a ramp ends.
    - `python tools/console.py dump`: save the last barcode capture (one reading per
      wheel count) to `dump_<time>.txt`; `capture` records all IR sensors + wheel
      counts for 8 s. Use `py -u` on Windows Git Bash so messages appear at once.
@@ -106,7 +112,7 @@ code is in `motion.c`). Splitting more into `drivers/` is fine, but keep it buil
   At step 1, GP21 instead of GP20 keeps the measured distance and skips to the spin.
 - **Hold GP20 2 s** (wheels lifted): motor check.
 - Any button while driving = stop. LEDs: green follow, cyan searching, purple obstacle,
-  red stopped. Double high beep = hump.
+  red stopped. Double high beep = hump or side ramp (one 300 ms beep when IDLE).
 - Calibrations are stored in flash on the car: reflashing keeps them.
 
 ## Status (2026-11-03)
@@ -126,4 +132,10 @@ check, flash-stored calibration, WiFi + MQTT both directions (14-byte telemetry 
 3. **Motion self-calibration spin step** has not passed yet (TRACK_WIDTH is the 120 mm
    default), so obstacle **bypass is disabled** until it does (the car just pauses).
 4. Check that false hump detections are gone after the latest fix.
+   Side ramp (one wheel, 2026-11-04): lift = track x tan|roll|. Read 11 mm on a test
+   drive over the team's ramp (9.2-9.7 mm by hand).
+   Uses the motion track width, still the 120 mm DEFAULT until the spin step passes:
+   measure tyre centre to tyre centre and set `HUMP_TRACK_MM`. Thresholds
+   (`HUMP_LIFT_*`, `HUMP_STEADY_DEG`) come from hand pushes only; check them with a
+   `console.py imu` recording while the car drives itself over the ramp.
 5. Corners: the line occasionally slips out in tight corners (recovers via the search).

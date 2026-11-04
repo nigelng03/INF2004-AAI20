@@ -11,7 +11,7 @@ C (Pico SDK 2.x) + **FreeRTOS V11** (kernel as a submodule in `lib/FreeRTOS-Kern
 | `line` | 4 | 10 ms | `subsystems/buddy3_line_barcode` | `packed_line_status_t`; `EVT_JUNCTION` |
 | `control` | 4 | 10 ms | `vehicle_controller` | `packed_controller_status_t`; motion commands |
 | `scanner` | 3 | 60 ms | `subsystems/buddy5_obstacle_avoidance` | `packed_obstacle_status_t` |
-| `imu` | 3 | 20 ms | `subsystems/buddy4_imu_terrain` | `packed_imu_status_t`; `EVT_HUMP`, `EVT_COLLISION` |
+| `imu` | 3 | 20 ms | `subsystems/buddy4_imu_terrain` | `packed_imu_status_t`, `packed_imu_tilt_t`; `EVT_HUMP` (both wheels or one wheel), `EVT_COLLISION` |
 | `barcode` | 2 | 2 ms | `subsystems/buddy3_line_barcode` | `EVT_BARCODE` (samples the barcode sensor's ADC, bins by encoder count, decodes) |
 | `telemetry` | 1 | 50 ms | `subsystems/buddy1_wifi_telemetry` | MQTT binary frames |
 | `console` | 1 | 50 ms | `rtos` | USB diagnostics (`s`, `r`, `w`, `b`, `d`, `c`); `t` posts `EVT_TEST_DRIVE` (or press GP20 + GP21 together) |
@@ -43,7 +43,7 @@ and routes each pin to its driver.
 
 Buttons: **GP21** = line calibration, **hold GP21 2 s** = motion self-calibration,
 **GP20** = start, **hold GP20 2 s** = motor check, **any button while driving** = stop.
-Double high beep = hump detected.
+Hump or side ramp detected: double high beep while driving, one 300 ms beep (2000 Hz) when IDLE.
 
 ## Line following (tuned on the track)
 "Straddle" mode: the 18 mm line runs **between** the middle and right IR sensors
