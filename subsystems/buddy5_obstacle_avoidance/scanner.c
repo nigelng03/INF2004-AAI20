@@ -1,5 +1,11 @@
+/** @file scanner.c
+ *
+ * @brief Buddy 5: echo ISR, calm servo, obstacle watch task, profiling scan
+ * and the bypass manoeuvre.
+ */
+
+#include <stddef.h>
 #include "scanner.h"
-#include <stdlib.h>
 #include "FreeRTOS.h"
 #include "semphr.h"
 #include "task.h"
@@ -13,218 +19,595 @@
 #include "hardware/pwm.h"
 #include "hardware/timer.h"
 
-static volatile uint32_t g_status;          /* obstacle_status_t, scanner task writes */
-static volatile uint32_t g_rise_us;         /* ISR only */
-static TaskHandle_t volatile g_waiter;      /* task waiting for the echo */
-static SemaphoreHandle_t g_us_mutex;
-static volatile bool g_scanning;
-static int g_angle;                         /* servo angle, controller task only */
-static uint8_t g_no_rise_count;
+#define ECHO_WIDTH_MAX      0xFFFFu   /* 16 bits: up to 65 ms.          */
+#define US_PER_CM_ROUND     58u       /* Echo us per cm of distance.    */
+#define US_PER_MS           1000u
+#define PING_EXTRA_MS       3u        /* Echo starts ~0.5 ms late.      */
+#define TRIGGER_PULSE_US    10u
+#define NO_ECHO_LIMIT       10u       /* Pings with no pulse = fault.   */
+#define COUNTER_MAX         255u
+#define CLEAR_TO_RESUME     2u
+#define WATCH_EXTRA_CM      30u       /* Watch range beyond the trigger. */
+#define SERVO_RANGE_DEG     90
+#define SERVO_SPAN_DEG      180
+#define SERVO_PWM_CLKDIV    125.0f    /* 125 MHz / 125 = 1 MHz tick.    */
+#define SERVO_PWM_WRAP      19999u    /* 20 ms period (50 Hz).          */
+#define SCAN_POINTS_MAX     32u
+#define SAMPLES_PER_ANGLE   3u
+#define ECHO_WAIT_MS        5u
+#define SAMPLE_GAP_MS       40u
+#define EDGE_STEP_DEG       5
+#define EDGE_OFFSET_DEG     45
+#define LINE_SEEN_LEVEL     7u        /* LINE_SEEN 0.45 of 15.          */
+#define CM_TO_MM            10.0f
+#define QUARTER_TURN_DEG    90.0f
+#define SCANNER_STACK_WORDS 1024u
 
-/* ---------------------------------------------------------------- echo ISR */
-static void echo_isr(uint gpio, uint32_t events) {
-    (void)gpio;
-    uint32_t now = time_us_32();
-    if (events & GPIO_IRQ_EDGE_RISE) {
-        g_rise_us = now;
-        return;
-    }
-    TaskHandle_t waiter = g_waiter;
-    if (waiter) {
-        uint32_t width = now - g_rise_us;
-        if (width > 0xFFFF) width = 0xFFFF;              /* 16 bits: up to 65 ms */
-        BaseType_t woken = pdFALSE;
-        xTaskNotifyFromISR(waiter, width, eSetValueWithOverwrite, &woken);
-        portYIELD_FROM_ISR(woken);
-    }
-}
+static volatile uint32_t     g_status;       /* packed_obstacle_status_t. */
+static volatile uint32_t     g_rise_us;      /* ISR only.                 */
+static TaskHandle_t volatile gh_waiter;      /* Task waiting for an echo. */
+static SemaphoreHandle_t     gh_us_mutex;
+static volatile bool         gb_scanning;
+static int32_t               g_servo_angle;  /* Controller task only.     */
+static uint8_t               g_no_rise_count;
 
-/* ---------------------------------------------------------------- servo */
-static void servo_write(int deg) {
-    g_angle = deg;
-    if (SERVO_REVERSED) deg = -deg;
-    if (deg > 90) deg = 90;
-    if (deg < -90) deg = -90;
-    uint32_t us = (uint32_t)(SERVO_MIN_US + (deg + 90) * (SERVO_MAX_US - SERVO_MIN_US) / 180);
-    pwm_set_gpio_level(SERVO_GP, (uint16_t)us);        /* 1 MHz PWM tick: level = us */
-}
+static uint16_t scanner_ping_locked(uint16_t max_cm);
+static void     scanner_echo_isr(uint gpio, uint32_t events);
+static void     scanner_servo_write(int32_t degrees);
+static int32_t  scanner_abs(int32_t value);
+static void     scanner_task(void * p_arg);
+static uint16_t scanner_measure_at(int32_t degrees);
+static bool     scanner_line_seen(void);
 
-void scanner_point(int deg) {
-    if (deg > SERVO_LIMIT_DEG) deg = SERVO_LIMIT_DEG;
-    if (deg < -SERVO_LIMIT_DEG) deg = -SERVO_LIMIT_DEG;
-    while (abs(deg - g_angle) > SERVO_STEP_DEG) {      /* calm: small steps */
-        servo_write(g_angle + (deg > g_angle ? SERVO_STEP_DEG : -SERVO_STEP_DEG));
-        vTaskDelay(pdMS_TO_TICKS(SERVO_STEP_MS));
-    }
-    servo_write(deg);
-}
+/*!
+ * @brief Set up the trigger/echo pins, the echo ISR, the servo and mutex.
+ */
+void
+scanner_init (void)
+{
+    uint slice = pwm_gpio_to_slice_num(SERVO_GP);
 
-void scanner_init(void) {
     gpio_init(TRIG_GP);
     gpio_set_dir(TRIG_GP, GPIO_OUT);
-    gpio_put(TRIG_GP, 0);
+    gpio_put(TRIG_GP, false);
     gpio_init(ECHO_GP);
     gpio_set_dir(ECHO_GP, GPIO_IN);
-    gpio_irq_attach(ECHO_GP, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, echo_isr);
+    gpio_irq_attach(ECHO_GP, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL,
+                    scanner_echo_isr);
 
     gpio_set_function(SERVO_GP, GPIO_FUNC_PWM);
-    uint slice = pwm_gpio_to_slice_num(SERVO_GP);
-    pwm_set_clkdiv(slice, 125.0f);                      /* 125 MHz / 125 = 1 MHz */
-    pwm_set_wrap(slice, 20000 - 1);                     /* 50 Hz */
+    pwm_set_clkdiv(slice, SERVO_PWM_CLKDIV);
+    pwm_set_wrap(slice, SERVO_PWM_WRAP);
     pwm_set_enabled(slice, true);
-    servo_write(0);                                     /* one-off at start-up */
+    scanner_servo_write(0);                     /* One-off at start-up. */
 
-    g_us_mutex = xSemaphoreCreateMutex();
-    configASSERT(g_us_mutex);
+    gh_us_mutex = xSemaphoreCreateMutex();
+    configASSERT(NULL != gh_us_mutex);
 }
 
-/* ---------------------------------------------------------------- ping */
-uint16_t scanner_ping_cm(uint16_t max_cm) {
+/*!
+ * @brief Start the obstacle watch task.
+ */
+void
+scanner_start_task (void)
+{
+    BaseType_t result = xTaskCreate(scanner_task, "scanner",
+                                    SCANNER_STACK_WORDS, NULL, PRIO_SCANNER,
+                                    NULL);
+
+    configASSERT(pdPASS == result);
+}
+
+/*!
+ * @brief The latest published obstacle status.
+ *
+ * @return The packed status.
+ */
+packed_obstacle_status_t
+scanner_get_status (void)
+{
+    packed_obstacle_status_t status;
+
+    status.raw = packed_read(&g_status);
+
+    return (status);
+}
+
+/*!
+ * @brief One ping.
+ *
+ * @param[in] max_cm  Range to wait for.
+ *
+ * @return Distance in cm, or DISTANCE_NONE_CM if nothing is in range.
+ */
+uint16_t
+scanner_ping_cm (uint16_t max_cm)
+{
     uint16_t result = DISTANCE_NONE_CM;
-    xSemaphoreTake(g_us_mutex, portMAX_DELAY);
-    if (gpio_get(ECHO_GP)) {
-        /* this sensor holds ECHO high ~200 ms after a ping that heard nothing */
-        xSemaphoreGive(g_us_mutex);
-        return DISTANCE_NONE_CM;
+
+    (void) xSemaphoreTake(gh_us_mutex, portMAX_DELAY);
+
+    /* This sensor holds ECHO high ~200 ms after a ping that heard nothing;
+     * a new ping can't start until it drops.
+     */
+    if (!gpio_get(ECHO_GP))
+    {
+        result = scanner_ping_locked(max_cm);
     }
-    xTaskNotifyStateClear(NULL);
-    g_waiter = xTaskGetCurrentTaskHandle();
-    gpio_put(TRIG_GP, 1);
-    busy_wait_us_32(10);
-    gpio_put(TRIG_GP, 0);
-    uint32_t width = 0;
-    /* echo starts ~0.5 ms after the trigger; allow the round trip for max_cm */
-    TickType_t wait = pdMS_TO_TICKS((uint32_t)max_cm * 58u / 1000u + 3u);
-    bool got = xTaskNotifyWait(0, 0xFFFFFFFFu, &width, wait) == pdTRUE;
-    g_waiter = NULL;
-    if (got && width > 0) {
-        uint32_t cm = width / 58u;
-        if (cm <= max_cm) result = (uint16_t)cm;
-        g_no_rise_count = 0;
-    } else if (!gpio_get(ECHO_GP)) {
-        if (g_no_rise_count < 255) g_no_rise_count++;   /* no echo pulse at all */
-    } else {
-        g_no_rise_count = 0;                             /* long pulse: sensor alive */
-    }
-    faults_assign(FAULT_NO_ECHO, g_no_rise_count >= 10);
-    xSemaphoreGive(g_us_mutex);
-    return result;
+
+    (void) xSemaphoreGive(gh_us_mutex);
+
+    return (result);
 }
 
-obstacle_status_t scanner_get_status(void) {
-    obstacle_status_t s;
-    s.raw = packed_read(&g_status);
-    return s;
-}
+/*!
+ * @brief Turn the sensor to an angle in small, calm steps (blocks).
+ *
+ * @param[in] degrees  Target angle; + = left; limited to +-SERVO_LIMIT_DEG.
+ */
+void
+scanner_point (int32_t degrees)
+{
+    int32_t target = degrees;
 
-static void scanner_task(void *arg) {
-    (void)arg;
-    uint8_t near = 0, clear = 0, seq = 0;
-    bool blocked = false;
-    TickType_t last_wake = xTaskGetTickCount();
-    for (;;) {
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(PING_PERIOD_MS));
-        if (g_scanning) {
-            near = clear = 0;
-            blocked = false;
-            continue;
-        }
-        uint16_t d = scanner_ping_cm(OBSTACLE_TRIGGER_CM + 30);
-        bool close;
-        if (blocked) {        /* stay stopped while anything is near, however close */
-            close = d != DISTANCE_NONE_CM && d < OBSTACLE_TRIGGER_CM + OBSTACLE_RESUME_MARGIN_CM;
-        } else {              /* very close echoes while driving = the car seeing itself */
-            close = d != DISTANCE_NONE_CM && d >= OBSTACLE_MIN_CM && d < OBSTACLE_TRIGGER_CM;
-        }
-        near = close ? (uint8_t)(near < 255 ? near + 1 : 255) : 0;
-        clear = close ? 0 : (uint8_t)(clear < 255 ? clear + 1 : 255);
-        if (!blocked && near >= OBSTACLE_CONFIRM) blocked = true;
-        else if (blocked && clear >= 2) blocked = false;
-
-        obstacle_status_t s = { .raw = 0 };
-        s.f.distance_cm = d;
-        s.f.blocked = blocked;
-        s.f.seq = seq++;
-        packed_publish(&g_status, s.raw);
+    if (target > SERVO_LIMIT_DEG)
+    {
+        target = SERVO_LIMIT_DEG;
     }
-}
 
-void scanner_start_task(void) {
-    BaseType_t ok = xTaskCreate(scanner_task, "scanner", 1024, NULL, PRIO_SCANNER, NULL);
-    configASSERT(ok == pdPASS);
-}
-
-/* ---------------------------------------------------------------- scan */
-static uint16_t measure_at(int deg) {
-    scanner_point(deg);
-    vTaskDelay(pdMS_TO_TICKS(SERVO_SETTLE_MS));
-    uint16_t r[3];
-    uint8_t n = 0;
-    for (int i = 0; i < 3; i++) {
-        while (gpio_get(ECHO_GP)) vTaskDelay(pdMS_TO_TICKS(5));
-        uint16_t d = scanner_ping_cm(SCAN_RANGE_CM);
-        if (d != DISTANCE_NONE_CM && d >= OBSTACLE_MIN_CM) r[n++] = d;   /* skip self-echo */
-        vTaskDelay(pdMS_TO_TICKS(40));
+    if (target < -SERVO_LIMIT_DEG)
+    {
+        target = -SERVO_LIMIT_DEG;
     }
-    if (n == 0) return DISTANCE_NONE_CM;
-    for (uint8_t i = 1; i < n; i++)                     /* median of up to 3 */
-        for (uint8_t j = i; j > 0 && r[j - 1] > r[j]; j--) {
-            uint16_t t = r[j]; r[j] = r[j - 1]; r[j - 1] = t;
-        }
-    return r[n / 2];
+
+    while (scanner_abs(target - g_servo_angle) > SERVO_STEP_DEG)
+    {
+        int32_t step = (target > g_servo_angle) ? SERVO_STEP_DEG
+                                                : -SERVO_STEP_DEG;
+
+        scanner_servo_write(g_servo_angle + step);
+        vTaskDelay(pdMS_TO_TICKS(SERVO_STEP_MS));
+    }
+
+    scanner_servo_write(target);
 }
 
-obstacle_profile_t scanner_scan(int16_t *left_extent_cm, int16_t *right_extent_cm) {
-    scan_point_t pts[32];
-    uint8_t n = 0;
-    g_scanning = true;
-    for (int a = SCAN_START_DEG; a <= SCAN_STOP_DEG && n < 32; a += SCAN_STEP_DEG) {
-        pts[n].angle_deg = (int8_t)a;
-        pts[n].distance_cm = measure_at(a);
-        n++;
+/*!
+ * @brief Coarse sweep, then fine steps beyond each edge (blocks).
+ *
+ * @param[out] p_left_extent_cm   Lateral offset of the left edge.
+ * @param[out] p_right_extent_cm  Lateral offset of the right edge.
+ *
+ * @return The obstacle profile.
+ */
+packed_obstacle_profile_t
+scanner_scan (int16_t * p_left_extent_cm, int16_t * p_right_extent_cm)
+{
+    obstacle_profile_point_t  points[SCAN_POINTS_MAX];
+    obstacle_profile_point_t  work[SCAN_POINTS_MAX];
+    packed_obstacle_profile_t coarse;
+    uint8_t                   count = 0u;
+
+    gb_scanning = true;
+
+    for (int32_t angle = SCAN_START_DEG; (angle <= SCAN_STOP_DEG)
+         && (count < SCAN_POINTS_MAX); angle += SCAN_STEP_DEG)
+    {
+        /* Cast: angle is -45..45. */
+        points[count].angle_deg   = (int8_t) angle;
+        points[count].distance_cm = scanner_measure_at(angle);
+        count++;
     }
-    scan_point_t tmp[32];
-    for (uint8_t i = 0; i < n; i++) tmp[i] = pts[i];
-    obstacle_profile_t coarse = obstacle_profile(tmp, n, SCAN_RANGE_CM, OBSTACLE_DEPTH_TOL_CM,
-                                                 OBSTACLE_JUMP_CM, NULL, NULL);
-    if (coarse.f.valid) {                               /* fine steps beyond each edge */
-        int edges[2] = {(int)coarse.f.left_edge * 5 - 45, (int)coarse.f.right_edge * 5 - 45};
-        int outward[2] = {1, -1};
-        for (int e = 0; e < 2; e++) {
-            for (int k = 1; k <= SCAN_STEP_DEG / SCAN_FINE_STEP_DEG && n < 32; k++) {
-                int a = edges[e] + outward[e] * k * SCAN_FINE_STEP_DEG;
-                if (a < SCAN_START_DEG || a > SCAN_STOP_DEG || a % SCAN_STEP_DEG == 0) continue;
-                pts[n].angle_deg = (int8_t)a;
-                pts[n].distance_cm = measure_at(a);
-                n++;
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        work[index] = points[index];
+    }
+
+    coarse = obstacle_profile_build(work, count, SCAN_RANGE_CM,
+                                    OBSTACLE_DEPTH_TOL_CM, OBSTACLE_JUMP_CM,
+                                    NULL, NULL);
+
+    if (0u != coarse.f.valid)
+    {
+        /* Cast: a 5-bit edge index 0..18 fits int32_t. */
+        int32_t const left_deg  = (((int32_t) coarse.f.left_edge)
+                                   * EDGE_STEP_DEG) - EDGE_OFFSET_DEG;
+        /* Cast: a 5-bit edge index 0..18 fits int32_t. */
+        int32_t const right_deg = (((int32_t) coarse.f.right_edge)
+                                   * EDGE_STEP_DEG) - EDGE_OFFSET_DEG;
+        /* Fine steps outward beyond each coarse edge. */
+        int32_t const edges[]   = {left_deg, right_deg};
+        int32_t const outward[] = {1, -1};
+
+        for (uint32_t side = 0u; side < 2u; side++)
+        {
+            for (int32_t step = 1; (step <= (SCAN_STEP_DEG
+                                             / SCAN_FINE_STEP_DEG))
+                 && (count < SCAN_POINTS_MAX); step++)
+            {
+                int32_t angle = edges[side]
+                                + (outward[side] * step * SCAN_FINE_STEP_DEG);
+                bool    b_new = (angle >= SCAN_START_DEG)
+                                && (angle <= SCAN_STOP_DEG)
+                                && (0 != (angle % SCAN_STEP_DEG));
+
+                if (b_new)
+                {
+                    /* Cast: angle is -45..45. */
+                    points[count].angle_deg   = (int8_t) angle;
+                    points[count].distance_cm = scanner_measure_at(angle);
+                    count++;
+                }
             }
         }
     }
+
     scanner_point(0);
-    g_scanning = false;
-    return obstacle_profile(pts, n, SCAN_RANGE_CM, OBSTACLE_DEPTH_TOL_CM, OBSTACLE_JUMP_CM,
-                            left_extent_cm, right_extent_cm);
+    gb_scanning = false;
+
+    return (obstacle_profile_build(points, count, SCAN_RANGE_CM,
+                                   OBSTACLE_DEPTH_TOL_CM, OBSTACLE_JUMP_CM,
+                                   p_left_extent_cm, p_right_extent_cm));
 }
 
-/* ---------------------------------------------------------------- bypass */
-static bool line_seen(void) {
-    line_status_t s = line_get_status();
-    return s.f.edge >= 7 || s.f.center >= 7;            /* LINE_SEEN 0.45 of 15 */
+/*!
+ * @brief Drive around the obstacle on the profile's side and find the line
+ * again (blocks).
+ *
+ * @param[in] p_profile        The obstacle profile.
+ * @param[in] left_extent_cm   Lateral offset of the left edge.
+ * @param[in] right_extent_cm  Lateral offset of the right edge.
+ * @param[in] p_abort          Checked during every move; may be NULL.
+ *
+ * @return true if the car is back on the line.
+ */
+bool
+scanner_bypass (packed_obstacle_profile_t const * p_profile,
+                int16_t left_extent_cm, int16_t right_extent_cm,
+                motion_abort_fn_t p_abort)
+{
+    bool      b_left  = (0u != p_profile->f.side_left);
+    float32_t side    = b_left ? 1.0f : -1.0f;
+    float32_t edge_cm = b_left ? left_extent_cm : -right_extent_cm;
+    float32_t offset  = ((edge_cm > 0.0f) ? (edge_cm * CM_TO_MM) : 0.0f)
+                        + BYPASS_MARGIN_MM + CAR_HALF_WIDTH_MM;
+    float32_t past    = (p_profile->f.distance_cm * CM_TO_MM)
+                        + OBSTACLE_DEPTH_MM + BYPASS_MARGIN_MM;
+    float32_t speed   = BYPASS_SPEED_MM_S;
+    bool      b_ok;
+
+    b_ok = motion_turn(QUARTER_TURN_DEG * side, speed, p_abort);
+
+    if (b_ok)
+    {
+        b_ok = motion_drive_distance(offset, speed, p_abort);
+    }
+
+    if (b_ok)
+    {
+        b_ok = motion_turn(-QUARTER_TURN_DEG * side, speed, p_abort);
+    }
+
+    if (b_ok)
+    {
+        b_ok = motion_drive_distance(past, speed, p_abort);
+    }
+
+    if (b_ok)
+    {
+        b_ok = motion_turn(-QUARTER_TURN_DEG * side, speed, p_abort);
+    }
+
+    if (b_ok)
+    {
+        b_ok = motion_drive_until(scanner_line_seen, speed,
+                                  offset + REACQUIRE_MAX_MM, p_abort);
+    }
+
+    if (b_ok)
+    {
+        (void) motion_drive_distance(SENSOR_TO_AXLE_MM, speed, p_abort);
+        b_ok = motion_turn(QUARTER_TURN_DEG * side, speed, p_abort);
+    }
+
+    return (b_ok);
 }
 
-bool scanner_bypass(const obstacle_profile_t *p, int16_t left_extent_cm,
-                    int16_t right_extent_cm, bool (*abort)(void)) {
-    float side = p->f.side_left ? 1.0f : -1.0f;
-    float edge_cm = p->f.side_left ? (float)left_extent_cm : -(float)right_extent_cm;
-    float offset = (edge_cm > 0 ? edge_cm * 10.0f : 0.0f) + BYPASS_MARGIN_MM + CAR_HALF_WIDTH_MM;
-    float past = (float)p->f.distance_cm * 10.0f + OBSTACLE_DEPTH_MM + BYPASS_MARGIN_MM;
-    float v = BYPASS_SPEED_MM_S;
-    if (!motion_turn(90.0f * side, v, abort)) return false;
-    if (!motion_drive_distance(offset, v, abort)) return false;
-    if (!motion_turn(-90.0f * side, v, abort)) return false;
-    if (!motion_drive_distance(past, v, abort)) return false;
-    if (!motion_turn(-90.0f * side, v, abort)) return false;
-    if (!motion_drive_until(line_seen, v, offset + REACQUIRE_MAX_MM, abort)) return false;
-    motion_drive_distance(SENSOR_TO_AXLE_MM, v, abort);
-    return motion_turn(90.0f * side, v, abort);
+/*!
+ * @brief One ping; the caller holds the ultrasonic mutex.
+ *
+ * @param[in] max_cm  Range to wait for.
+ *
+ * @return Distance in cm, or DISTANCE_NONE_CM if nothing is in range.
+ */
+static uint16_t
+scanner_ping_locked (uint16_t max_cm)
+{
+    uint16_t   result = DISTANCE_NONE_CM;
+    uint32_t   width  = 0u;
+    TickType_t wait   = pdMS_TO_TICKS(((max_cm * US_PER_CM_ROUND)
+                                       / US_PER_MS) + PING_EXTRA_MS);
+    bool       b_got;
+
+    (void) xTaskNotifyStateClear(NULL);
+    gh_waiter = xTaskGetCurrentTaskHandle();
+    gpio_put(TRIG_GP, true);
+    busy_wait_us_32(TRIGGER_PULSE_US);
+    gpio_put(TRIG_GP, false);
+    b_got     = (pdTRUE == xTaskNotifyWait(0u, UINT32_MAX, &width, wait));
+    gh_waiter = NULL;
+
+    if (b_got && (width > 0u))
+    {
+        uint32_t distance_cm = width / US_PER_CM_ROUND;
+
+        if (distance_cm <= max_cm)
+        {
+            /* Cast: distance_cm <= max_cm, a uint16_t. */
+            result = (uint16_t) distance_cm;
+        }
+
+        g_no_rise_count = 0u;
+    }
+    else if (!gpio_get(ECHO_GP))
+    {
+        /* No echo pulse at all. */
+        g_no_rise_count = (g_no_rise_count < COUNTER_MAX)
+                          ? (g_no_rise_count + 1u) : COUNTER_MAX;
+    }
+    else
+    {
+        g_no_rise_count = 0u;                   /* Long pulse: alive. */
+    }
+
+    faults_assign(FAULT_NO_ECHO, (g_no_rise_count >= NO_ECHO_LIMIT));
+
+    return (result);
 }
+
+/*!
+ * @brief ECHO edge: note the rise, send the pulse width on the fall.
+ *
+ * @param[in] gpio    Unused (only the echo pin is registered).
+ * @param[in] events  GPIO_IRQ_EDGE_RISE or GPIO_IRQ_EDGE_FALL.
+ */
+static void
+scanner_echo_isr (uint gpio, uint32_t events)
+{
+    uint32_t     now_us = time_us_32();
+    TaskHandle_t waiter = gh_waiter;
+
+    (void) gpio;
+
+    if (0u != (events & GPIO_IRQ_EDGE_RISE))
+    {
+        g_rise_us = now_us;
+    }
+    else if (NULL != waiter)
+    {
+        uint32_t   width   = now_us - g_rise_us;
+        BaseType_t b_woken = pdFALSE;
+
+        if (width > ECHO_WIDTH_MAX)
+        {
+            width = ECHO_WIDTH_MAX;
+        }
+
+        (void) xTaskNotifyFromISR(waiter, width, eSetValueWithOverwrite,
+                                  &b_woken);
+        portYIELD_FROM_ISR(b_woken);
+    }
+    else
+    {
+        /* A falling edge nobody is waiting for: ignore it. */
+    }
+}
+
+/*!
+ * @brief Set the servo pulse for an angle (no smoothing).
+ *
+ * @param[in] degrees  Angle; + = left; limited to +-90.
+ */
+static void
+scanner_servo_write (int32_t degrees)
+{
+    int32_t angle = degrees;
+    int32_t pulse_us;
+
+    g_servo_angle = degrees;
+
+    if (0 != SERVO_REVERSED)
+    {
+        angle = -angle;
+    }
+
+    if (angle > SERVO_RANGE_DEG)
+    {
+        angle = SERVO_RANGE_DEG;
+    }
+
+    if (angle < -SERVO_RANGE_DEG)
+    {
+        angle = -SERVO_RANGE_DEG;
+    }
+
+    pulse_us = SERVO_MIN_US + (((angle + SERVO_RANGE_DEG)
+                                * (SERVO_MAX_US - SERVO_MIN_US))
+                               / SERVO_SPAN_DEG);
+    /* Cast: 500..2500 us; with a 1 MHz PWM tick, level = microseconds. */
+    pwm_set_gpio_level(SERVO_GP, (uint16_t) pulse_us);
+}
+
+/*!
+ * @brief Absolute value.
+ *
+ * @param[in] value  The value (not INT32_MIN).
+ *
+ * @return |value|.
+ */
+static int32_t
+scanner_abs (int32_t value)
+{
+    return ((value < 0) ? -value : value);
+}
+
+/*!
+ * @brief The obstacle watch task: ping, debounce, publish.
+ *
+ * @param[in] p_arg  Unused.
+ */
+static void
+scanner_task (void * p_arg)
+{
+    uint8_t    near_count  = 0u;
+    uint8_t    clear_count = 0u;
+    uint8_t    seq         = 0u;
+    bool       b_blocked   = false;
+    TickType_t last_wake;
+
+    (void) p_arg;
+    last_wake = xTaskGetTickCount();
+
+    for (;;)
+    {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(PING_PERIOD_MS));
+
+        if (gb_scanning)
+        {
+            near_count  = 0u;
+            clear_count = 0u;
+            b_blocked   = false;
+        }
+        else
+        {
+            uint16_t distance = scanner_ping_cm(OBSTACLE_TRIGGER_CM
+                                                + WATCH_EXTRA_CM);
+            bool     b_echo   = (DISTANCE_NONE_CM != distance);
+            bool     b_close;
+            packed_obstacle_status_t status = { .raw = 0u };
+
+            if (b_blocked)
+            {
+                /* Stay stopped while anything is near, however close. */
+                b_close = b_echo && (distance < (OBSTACLE_TRIGGER_CM
+                                                 + OBSTACLE_RESUME_MARGIN_CM));
+            }
+            else
+            {
+                /* Very close echoes while driving = the car seeing itself. */
+                b_close = b_echo && (distance >= OBSTACLE_MIN_CM)
+                          && (distance < OBSTACLE_TRIGGER_CM);
+            }
+
+            if (b_close)
+            {
+                near_count  = (near_count < COUNTER_MAX) ? (near_count + 1u)
+                                                         : COUNTER_MAX;
+                clear_count = 0u;
+            }
+            else
+            {
+                near_count  = 0u;
+                clear_count = (clear_count < COUNTER_MAX)
+                              ? (clear_count + 1u) : COUNTER_MAX;
+            }
+
+            if ((!b_blocked) && (near_count >= OBSTACLE_CONFIRM))
+            {
+                b_blocked = true;
+            }
+            else if (b_blocked && (clear_count >= CLEAR_TO_RESUME))
+            {
+                b_blocked = false;
+            }
+            else
+            {
+                /* No change. */
+            }
+
+            status.f.distance_cm = distance;
+            status.f.blocked     = b_blocked;
+            status.f.seq         = seq;
+            seq++;
+            packed_publish(&g_status, status.raw);
+        }
+    }
+}
+
+/*!
+ * @brief Point the sensor and take the median of up to 3 pings.
+ *
+ * @param[in] degrees  The angle to measure at.
+ *
+ * @return The median distance in cm, or DISTANCE_NONE_CM.
+ */
+static uint16_t
+scanner_measure_at (int32_t degrees)
+{
+    uint16_t readings[SAMPLES_PER_ANGLE];
+    uint32_t count  = 0u;
+    uint16_t result = DISTANCE_NONE_CM;
+
+    scanner_point(degrees);
+    vTaskDelay(pdMS_TO_TICKS(SERVO_SETTLE_MS));
+
+    for (uint32_t sample = 0u; sample < SAMPLES_PER_ANGLE; sample++)
+    {
+        uint16_t distance;
+
+        while (gpio_get(ECHO_GP))
+        {
+            vTaskDelay(pdMS_TO_TICKS(ECHO_WAIT_MS));
+        }
+
+        distance = scanner_ping_cm(SCAN_RANGE_CM);
+
+        /* Skip "no echo" and the car's own bracket. */
+        if ((DISTANCE_NONE_CM != distance) && (distance >= OBSTACLE_MIN_CM))
+        {
+            readings[count] = distance;
+            count++;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(SAMPLE_GAP_MS));
+    }
+
+    if (count > 0u)
+    {
+        /* Insertion sort, then the median of up to 3. */
+        for (uint32_t index = 1u; index < count; index++)
+        {
+            uint16_t key  = readings[index];
+            uint32_t slot = index;
+
+            while ((slot > 0u) && (readings[slot - 1u] > key))
+            {
+                readings[slot] = readings[slot - 1u];
+                slot--;
+            }
+
+            readings[slot] = key;
+        }
+
+        result = readings[count / 2u];
+    }
+
+    return (result);
+}
+
+/*!
+ * @brief Does either line sensor see the line (for the bypass)?
+ *
+ * @return true if the edge or centre sensor reads black.
+ */
+static bool
+scanner_line_seen (void)
+{
+    packed_line_status_t status = line_get_status();
+
+    return ((status.f.edge >= LINE_SEEN_LEVEL)
+            || (status.f.center >= LINE_SEEN_LEVEL));
+}
+
+/*** end of file ***/

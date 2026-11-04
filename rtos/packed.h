@@ -1,40 +1,55 @@
-/*
- * packed.h - minimum-bit data representation for all application data.
+/** @file packed.h
+ *
+ * @brief Minimum-bit data representation for all application data.
  *
  * Change requirement: every application field uses only the bits its valid
- * range needs (C bit-fields or explicit masks/shifts), faults live in one shared
- * bitmask, and packed data shared between tasks or with an ISR is accessed safely.
+ * range needs (C bit-fields or explicit masks and shifts), faults live in one
+ * shared bitmask, and packed data shared between tasks or with an ISR is
+ * accessed safely.
  *
  * Sharing rules used throughout the firmware:
- *  - Each packed record below is a union of a bit-field view (.f) and one 32-bit
- *    word (.raw). A record shared between tasks has ONE writer, which builds the
- *    new value in a local copy and publishes it with a single aligned 32-bit store
- *    (packed_publish). Readers take one aligned 32-bit load (packed_read). On the
- *    RP2040 (Cortex-M0+) aligned 32-bit loads/stores are single instructions, so
- *    readers can never see a half-updated record and no read-modify-write happens
- *    on shared memory.
+ *  - Each packed record below is a union of a bit-field view (.f) and one
+ *    32-bit word (.raw). A record shared between tasks has ONE writer, which
+ *    builds the new value in a local copy and publishes it with a single
+ *    aligned 32-bit store (packed_publish). Readers take one aligned 32-bit
+ *    load (packed_read). On the RP2040 (Cortex-M0+) aligned 32-bit loads and
+ *    stores are single instructions, so readers never see a half-updated
+ *    record and no read-modify-write happens on shared memory.
  *  - Data with SEVERAL writers (the fault bitmask) is only changed inside a
- *    critical section that also masks interrupts (faults.c), so a task and an
- *    ISR can never lose each other's bit updates.
- *  - ISR -> task data goes through FreeRTOS primitives (stream buffer, task
+ *    critical section that also masks interrupts (faults.c), so a task and
+ *    an ISR can never lose each other's bit updates.
+ *  - ISR to task data goes through FreeRTOS primitives (stream buffer, task
  *    notifications) built for that purpose.
  *  - MQTT frames are NOT laid out with bit-fields (their layout is compiler
- *    dependent): frame.c packs them with explicit masks and shifts, so the byte
- *    format is fixed and documented.
+ *    dependent): frame.c packs them with explicit masks and shifts, so the
+ *    byte format is fixed and documented. The .raw words below never leave
+ *    the processor, so the compiler's bit order inside them does not matter.
+ *  - Signed values are stored in UNSIGNED bit-fields as two's complement
+ *    (BARR-C rule 5.3a forbids signed bit-fields). Write them with
+ *    packed_to_field() and read them with packed_sign_extend().
  *
- * Bit widths are checked at compile time with _Static_assert.
+ * Bit widths are checked at compile time with _Static_assert (a documented
+ * C11 deviation, see docs/coding_standard.md).
  */
+
 #ifndef PACKED_H
 #define PACKED_H
 
 #include <stdint.h>
 
-/* ------------------------------------------------------------------------ */
-/* Enumerations sized to their number of values                              */
-/* ------------------------------------------------------------------------ */
+/* Floating-point type names required by BARR-C rule 5.4b. */
+typedef float  float32_t;
+typedef double float64_t;
+_Static_assert(4u == sizeof(float32_t), "float32_t must be 32 bits");
+_Static_assert(8u == sizeof(float64_t), "float64_t must be 64 bits");
+
+/* ---------------------------------------------------------------------- */
+/* Enumerations sized to their number of values                            */
+/* ---------------------------------------------------------------------- */
 
 /* Vehicle controller state: 6 states -> 3 bits (max 8). */
-typedef enum {
+typedef enum
+{
     STATE_IDLE = 0,
     STATE_CALIBRATING,
     STATE_FOLLOW,
@@ -42,12 +57,13 @@ typedef enum {
     STATE_AVOID,
     STATE_STOPPED,
     STATE_COUNT
-} vehicle_state_t;
-#define STATE_BITS 3
-_Static_assert(STATE_COUNT <= (1u << STATE_BITS), "state does not fit in 3 bits");
+} packed_vehicle_state_t;
+#define STATE_BITS 3u
+_Static_assert(STATE_COUNT <= (1u << STATE_BITS), "state needs > 3 bits");
 
-/* Navigation command from a barcode / MQTT: 6 values -> 3 bits. */
-typedef enum {
+/* Navigation command from a barcode or MQTT: 6 values -> 3 bits. */
+typedef enum
+{
     NAV_NONE = 0,
     NAV_LEFT,
     NAV_RIGHT,
@@ -55,12 +71,13 @@ typedef enum {
     NAV_UTURN,
     NAV_STOP,
     NAV_COUNT
-} nav_cmd_t;
-#define NAV_BITS 3
-_Static_assert(NAV_COUNT <= (1u << NAV_BITS), "nav command does not fit in 3 bits");
+} packed_nav_cmd_t;
+#define NAV_BITS 3u
+_Static_assert(NAV_COUNT <= (1u << NAV_BITS), "nav command needs > 3 bits");
 
 /* Why the car stopped: 8 reasons -> 3 bits. */
-typedef enum {
+typedef enum
+{
     STOP_NONE = 0,
     STOP_USER,
     STOP_LINE_LOST,
@@ -70,149 +87,186 @@ typedef enum {
     STOP_BARCODE,
     STOP_BYPASS_FAILED,
     STOP_COUNT
-} stop_reason_t;
-#define STOP_BITS 3
-_Static_assert(STOP_COUNT <= (1u << STOP_BITS), "stop reason does not fit in 3 bits");
+} packed_stop_reason_t;
+#define STOP_BITS 3u
+_Static_assert(STOP_COUNT <= (1u << STOP_BITS), "stop reason needs > 3 bits");
 
-/* Motion command mode: 4 values -> 2 bits. */
-typedef enum {
+/* Motion command mode: 3 values -> 2 bits. */
+typedef enum
+{
     MOTION_STOP = 0,
-    MOTION_SPEED,      /* closed-loop wheel speeds in mm/s            */
-    MOTION_DUTY,       /* open-loop duty in percent (motor check)     */
+    MOTION_SPEED,        /* Closed-loop wheel speeds in mm/s.      */
+    MOTION_DUTY,         /* Open-loop duty in percent (motor test). */
     MOTION_COUNT
-} motion_mode_t;
-#define MOTION_MODE_BITS 2
-_Static_assert(MOTION_COUNT <= (1u << MOTION_MODE_BITS), "motion mode does not fit in 2 bits");
+} packed_motion_mode_t;
+#define MOTION_MODE_BITS 2u
+_Static_assert(MOTION_COUNT <= (1u << MOTION_MODE_BITS),
+               "motion mode needs > 2 bits");
 
-/* ------------------------------------------------------------------------ */
-/* Fault bitmask: one bit per fault, shared by every task (see faults.c)     */
-/* ------------------------------------------------------------------------ */
-typedef enum {
-    FAULT_MOTOR_STALL   = 1u << 0,   /* a wheel is driven but not turning   */
-    FAULT_ENCODER       = 1u << 1,   /* encoder counts implausible           */
-    FAULT_IMU           = 1u << 2,   /* IMU missing or reads failing         */
-    FAULT_NO_ECHO       = 1u << 3,   /* ultrasonic gives no echo             */
-    FAULT_WIFI_LOST     = 1u << 4,   /* WiFi not connected                   */
-    FAULT_MQTT_LOST     = 1u << 5,   /* MQTT broker not connected            */
-    FAULT_LINE_LOST     = 1u << 6,   /* line not seen                        */
-    FAULT_OFF_TRACK     = 1u << 7,   /* no surface under the IR sensors      */
-} fault_bit_t;
-#define FAULT_BITS 8
-typedef uint8_t fault_mask_t;        /* exactly 8 faults -> 8 bits */
+/* ---------------------------------------------------------------------- */
+/* Fault bitmask: one bit per fault, shared by every task (see faults.c)   */
+/* ---------------------------------------------------------------------- */
+typedef enum
+{
+    FAULT_MOTOR_STALL = (1u << 0),   /* A wheel is driven but not turning. */
+    FAULT_ENCODER     = (1u << 1),   /* Encoder counts are implausible.    */
+    FAULT_IMU         = (1u << 2),   /* IMU missing or reads failing.      */
+    FAULT_NO_ECHO     = (1u << 3),   /* Ultrasonic gives no echo.          */
+    FAULT_WIFI_LOST   = (1u << 4),   /* WiFi not connected.                */
+    FAULT_MQTT_LOST   = (1u << 5),   /* MQTT broker not connected.         */
+    FAULT_LINE_LOST   = (1u << 6),   /* Line not seen.                     */
+    FAULT_OFF_TRACK   = (1u << 7)    /* No surface under the IR sensors.   */
+} packed_fault_bit_t;
+#define FAULT_BITS 8u
+typedef uint8_t packed_fault_mask_t; /* Exactly 8 faults -> 8 bits. */
 
-/* ------------------------------------------------------------------------ */
-/* Packed records: bit-field view + one 32-bit word                          */
-/* ------------------------------------------------------------------------ */
+/* ---------------------------------------------------------------------- */
+/* Field widths of the signed values (stored as two's complement)          */
+/* ---------------------------------------------------------------------- */
+#define SPEED_FIELD_BITS      11u    /* -1023..+1023 mm/s or duty %.    */
+#define LINE_ERROR_BITS        5u    /* -15..+15.                       */
+#define IMU_PITCH_BITS         8u    /* -128..+127 half degrees.        */
+#define IMU_YAW_BITS          10u    /* -512..+511 degrees per second.  */
+#define SPEED_FIELD_MAX     1023
+#define LINE_ERROR_MAX        15
 
-/* Motion command (controller -> motion task queue): 23 of 32 bits used.
- * Speeds: -1023..+1023 mm/s (top speed measured ~2400 counts/s; even at
- * 0.4 mm/count that is < 1000 mm/s) -> 11 bits signed. Duty: -100..+100 % fits
- * the same field. */
-typedef union {
-    struct {
-        int32_t  left       : 11;    /* mm/s (SPEED) or % (DUTY)             */
-        int32_t  right      : 11;
-        uint32_t mode       : MOTION_MODE_BITS;
-        uint32_t reserved   : 8;
+/* ---------------------------------------------------------------------- */
+/* Packed records: bit-field view + one 32-bit word                        */
+/* ---------------------------------------------------------------------- */
+
+/* Motion command (controller -> motion task queue): 24 of 32 bits used.
+ * Speeds -1023..+1023 mm/s (top speed measured ~2400 counts/s; even at
+ * 0.4 mm/count that is < 1000 mm/s) -> 11 bits two's complement. Duty
+ * -100..+100 % fits the same field.
+ */
+typedef union
+{
+    struct
+    {
+        uint32_t left     : SPEED_FIELD_BITS;  /* mm/s (SPEED) or % (DUTY). */
+        uint32_t right    : SPEED_FIELD_BITS;
+        uint32_t mode     : MOTION_MODE_BITS;
+        uint32_t reserved : 8;
     } f;
     uint32_t raw;
-} motion_cmd_t;
-_Static_assert(sizeof(motion_cmd_t) == 4, "motion_cmd_t must be one word");
+} packed_motion_cmd_t;
+_Static_assert(4u == sizeof(packed_motion_cmd_t), "motion cmd is one word");
 
-/* Motion status (motion task -> everyone). 32 bits.
- * Measured speeds -1023..+1023 mm/s -> 11 bits signed each. Stall flags 1 bit
- * each. Distance is a separate counter (needs 32 bits: see motion.h). */
-typedef union {
-    struct {
-        int32_t  left_mm_s  : 11;
-        int32_t  right_mm_s : 11;
-        uint32_t left_stall : 1;
-        uint32_t right_stall: 1;
-        uint32_t calibrated : 1;     /* mm/count + track width measured      */
-        uint32_t reserved   : 7;
+/* Motion status (motion task -> everyone). 25 bits used.
+ * Measured speeds -1023..+1023 mm/s -> 11 bits two's complement each. Stall
+ * flags 1 bit each. Distance is a separate counter (see motion.h).
+ */
+typedef union
+{
+    struct
+    {
+        uint32_t left_mm_s   : SPEED_FIELD_BITS;
+        uint32_t right_mm_s  : SPEED_FIELD_BITS;
+        uint32_t left_stall  : 1;
+        uint32_t right_stall : 1;
+        uint32_t calibrated  : 1;  /* mm/count + track width measured. */
+        uint32_t reserved    : 7;
     } f;
     uint32_t raw;
-} motion_status_t;
-_Static_assert(sizeof(motion_status_t) == 4, "motion_status_t must be one word");
+} packed_motion_status_t;
+_Static_assert(4u == sizeof(packed_motion_status_t),
+               "motion status is one word");
 
-/* Line status (line task -> controller). 30 bits.
+/* Line status (line task -> controller). 31 bits used.
  * Blackness of each IR sensor quantised to 0..15 -> 4 bits each (the analog
  * reading is noisy to roughly 1/16 of full scale anyway). Steering error
- * -15..+15 (+ = line to the LEFT) -> 5 bits signed. */
-typedef union {
-    struct {
-        uint32_t edge       : 4;     /* right line sensor blackness 0..15    */
-        uint32_t center     : 4;     /* middle line sensor                   */
-        uint32_t outer      : 4;     /* L-bracket barcode sensor             */
-        int32_t  error      : 5;     /* -15..+15, valid only if !lost        */
-        uint32_t lost       : 1;     /* line not seen for STRADDLE_BLIND_MS  */
-        uint32_t last_side  : 1;     /* 1 = line last seen on the LEFT       */
-        uint32_t crossing   : 1;     /* both line sensors black              */
-        uint32_t junction   : 1;     /* one-shot: junction confirmed         */
-        uint32_t off_track  : 1;     /* every sensor dark for OFF_TRACK_MS   */
+ * -15..+15 (+ = line to the LEFT) -> 5 bits two's complement.
+ */
+typedef union
+{
+    struct
+    {
+        uint32_t edge       : 4;   /* Right line sensor blackness 0..15.  */
+        uint32_t center     : 4;   /* Middle line sensor.                 */
+        uint32_t outer      : 4;   /* L-bracket barcode sensor.           */
+        uint32_t error      : LINE_ERROR_BITS;  /* Valid only if !lost.   */
+        uint32_t lost       : 1;   /* Line not seen for STRADDLE_BLIND_MS. */
+        uint32_t last_side  : 1;   /* 1 = line last seen on the LEFT.     */
+        uint32_t crossing   : 1;   /* Both line sensors black.            */
+        uint32_t junction   : 1;   /* One-shot: junction confirmed.       */
+        uint32_t off_track  : 1;   /* Every sensor dark for OFF_TRACK_MS. */
         uint32_t calibrated : 1;
-        uint32_t seq        : 8;     /* increments each update (0..255 wrap) */
+        uint32_t seq        : 8;   /* Increments each update (wraps).     */
         uint32_t reserved   : 1;
     } f;
     uint32_t raw;
-} line_status_t;
-_Static_assert(sizeof(line_status_t) == 4, "line_status_t must be one word");
+} packed_line_status_t;
+_Static_assert(4u == sizeof(packed_line_status_t), "line status is one word");
 
-/* Decoded barcode (barcode task -> controller). 24 bits.
+/* Decoded barcode (barcode task -> controller). 24 bits used.
  * Code 39 has 44 symbols -> 6-bit index per character. The track uses one
  * character between the * start/stop marks; up to 3 are kept -> 18 bits +
- * 2-bit length + 3-bit nav command + 1-bit valid. */
-typedef union {
-    struct {
-        uint32_t c0         : 6;     /* Code 39 symbol index 0..43           */
-        uint32_t c1         : 6;
-        uint32_t c2         : 6;
-        uint32_t length     : 2;     /* 0..3 characters                      */
-        uint32_t command    : NAV_BITS;
-        uint32_t valid      : 1;
-        uint32_t reserved   : 8;
+ * 2-bit length + 3-bit nav command + 1-bit valid.
+ */
+typedef union
+{
+    struct
+    {
+        uint32_t c0       : 6;     /* Code 39 symbol index 0..43. */
+        uint32_t c1       : 6;
+        uint32_t c2       : 6;
+        uint32_t length   : 2;     /* 0..3 characters.            */
+        uint32_t command  : NAV_BITS;
+        uint32_t valid    : 1;
+        uint32_t reserved : 8;
     } f;
     uint32_t raw;
-} barcode_result_t;
-_Static_assert(sizeof(barcode_result_t) == 4, "barcode_result_t must be one word");
+} packed_barcode_result_t;
+_Static_assert(4u == sizeof(packed_barcode_result_t),
+               "barcode result is one word");
 
-/* Obstacle status (scanner task -> controller). 10 bits.
- * Distance 0..511 cm (ultrasonic range ~400 cm) -> 9 bits; 511 = no echo. */
-typedef union {
-    struct {
-        uint32_t distance_cm: 9;
-        uint32_t blocked    : 1;
-        uint32_t seq        : 8;
-        uint32_t reserved   : 14;
+/* Obstacle status (scanner task -> controller). 18 bits used.
+ * Distance 0..511 cm (ultrasonic range ~400 cm) -> 9 bits; 511 = no echo.
+ */
+typedef union
+{
+    struct
+    {
+        uint32_t distance_cm : 9;
+        uint32_t blocked     : 1;
+        uint32_t seq         : 8;
+        uint32_t reserved    : 14;
     } f;
     uint32_t raw;
-} obstacle_status_t;
-_Static_assert(sizeof(obstacle_status_t) == 4, "obstacle_status_t must be one word");
+} packed_obstacle_status_t;
+_Static_assert(4u == sizeof(packed_obstacle_status_t),
+               "obstacle status is one word");
 #define DISTANCE_NONE_CM 511u
 
-/* Obstacle profile from a servo scan. 28 bits.
- * Width / distance 0..255 cm -> 8 bits. Edge angles -45..+45 deg in 5-deg steps
- * -> index 0..18 -> 5 bits. The chosen side (more clearance) -> 1 bit; the raw
- * clearances are only needed inside the scan and are not stored. */
-typedef union {
-    struct {
-        uint32_t distance_cm: 8;
-        uint32_t width_cm   : 8;
-        uint32_t left_edge  : 5;     /* (angle + 45) / 5                     */
-        uint32_t right_edge : 5;
-        uint32_t side_left  : 1;     /* 1 = bypass on the left               */
-        uint32_t valid      : 1;
-        uint32_t reserved   : 4;
+/* Obstacle profile from a servo scan. 28 bits used.
+ * Width / distance 0..255 cm -> 8 bits. Edge angles -45..+45 deg in 5-deg
+ * steps -> index 0..18 -> 5 bits. The chosen side (more clearance) -> 1 bit.
+ */
+typedef union
+{
+    struct
+    {
+        uint32_t distance_cm : 8;
+        uint32_t width_cm    : 8;
+        uint32_t left_edge   : 5;  /* (angle + 45) / 5. */
+        uint32_t right_edge  : 5;
+        uint32_t side_left   : 1;  /* 1 = bypass on the left. */
+        uint32_t valid       : 1;
+        uint32_t reserved    : 4;
     } f;
     uint32_t raw;
-} obstacle_profile_t;
-_Static_assert(sizeof(obstacle_profile_t) == 4, "obstacle_profile_t must be one word");
+} packed_obstacle_profile_t;
+_Static_assert(4u == sizeof(packed_obstacle_profile_t),
+               "obstacle profile is one word");
 
-/* Hump measurement (IMU task -> controller). 24 bits.
- * Peak height 0..255 mm -> 8 bits; length 0..1023 mm in 4 mm steps -> 8 bits
- * (0..1020 mm); max pitch 0..63 deg -> 6 bits. */
-typedef union {
-    struct {
+/* Hump measurement (IMU task -> controller). 23 bits used.
+ * Peak height 0..255 mm -> 8 bits; length 0..1020 mm in 4 mm steps -> 8 bits;
+ * max pitch 0..63 deg -> 6 bits.
+ */
+typedef union
+{
+    struct
+    {
         uint32_t peak_mm    : 8;
         uint32_t length_4mm : 8;
         uint32_t max_pitch  : 6;
@@ -220,53 +274,69 @@ typedef union {
         uint32_t reserved   : 9;
     } f;
     uint32_t raw;
-} hump_result_t;
-_Static_assert(sizeof(hump_result_t) == 4, "hump_result_t must be one word");
+} packed_hump_result_t;
+_Static_assert(4u == sizeof(packed_hump_result_t), "hump result is one word");
 
-/* IMU status (IMU task -> everyone). 32 bits.
- * Pitch -64.0..+63.5 deg in 0.5-deg steps -> 8 bits signed. Yaw rate
- * -512..+511 deg/s -> 10 bits signed. |a| 0..7.9 g in 1/16 g -> 7 bits. */
-typedef union {
-    struct {
-        int32_t  pitch_half_deg : 8;
-        int32_t  yaw_rate_dps   : 10;
+/* IMU status (IMU task -> everyone). 27 bits used.
+ * Pitch -64.0..+63.5 deg in 0.5-deg steps -> 8 bits two's complement. Yaw
+ * rate -512..+511 deg/s -> 10 bits two's complement. |a| 0..7.9 g in 1/16 g
+ * -> 7 bits.
+ */
+typedef union
+{
+    struct
+    {
+        uint32_t pitch_half_deg : IMU_PITCH_BITS;
+        uint32_t yaw_rate_dps   : IMU_YAW_BITS;
         uint32_t accel_16th_g   : 7;
         uint32_t available      : 1;
         uint32_t on_ramp        : 1;
         uint32_t reserved       : 5;
     } f;
     uint32_t raw;
-} imu_status_t;
-_Static_assert(sizeof(imu_status_t) == 4, "imu_status_t must be one word");
+} packed_imu_status_t;
+_Static_assert(4u == sizeof(packed_imu_status_t), "imu status is one word");
 
-/* Controller event message (any task / ISR -> controller queue). 32 bits.
- * 4-bit event type + 28-bit payload (holds any of the packed records' low bits). */
-typedef enum {
+/* Controller event message (any task or ISR -> controller queue). 32 bits.
+ * 4-bit event type + 28-bit payload (holds any packed record's low bits).
+ */
+typedef enum
+{
     EVT_NONE = 0,
-    EVT_BARCODE,        /* payload = barcode_result_t.raw (24 bits)   */
-    EVT_HUMP,           /* payload = hump_result_t.raw (23 bits)      */
-    EVT_COLLISION,      /* payload = |a| in 1/16 g (7 bits)            */
-    EVT_REMOTE_CMD,     /* payload = remote command (see frame.h)      */
-    EVT_JUNCTION,       /* payload = 0 (line task confirmed a junction) */
+    EVT_BARCODE,         /* Payload = barcode result .raw (24 bits).   */
+    EVT_HUMP,            /* Payload = hump result .raw (23 bits).      */
+    EVT_COLLISION,       /* Payload = |a| in 1/16 g (7 bits).          */
+    EVT_REMOTE_CMD,      /* Payload = remote command (see frame.h).    */
+    EVT_JUNCTION,        /* Payload = 0 (line task saw a junction).    */
+    EVT_TEST_DRIVE,      /* Payload = 0 (console 't': barcode test).   */
     EVT_COUNT
-} event_type_t;
-#define EVENT_TYPE_BITS 4
-_Static_assert(EVT_COUNT <= (1u << EVENT_TYPE_BITS), "event type does not fit in 4 bits");
+} packed_event_type_t;
+#define EVENT_TYPE_BITS 4u
+#define EVENT_PAYLOAD_BITS 28u
+#define EVENT_PAYLOAD_MASK 0x0FFFFFFFu
+_Static_assert(EVT_COUNT <= (1u << EVENT_TYPE_BITS),
+               "event type needs > 4 bits");
 
-typedef union {
-    struct {
-        uint32_t type       : EVENT_TYPE_BITS;
-        uint32_t payload    : 28;
+typedef union
+{
+    struct
+    {
+        uint32_t type    : EVENT_TYPE_BITS;
+        uint32_t payload : EVENT_PAYLOAD_BITS;
     } f;
     uint32_t raw;
-} controller_event_t;
-_Static_assert(sizeof(controller_event_t) == 4, "controller_event_t must be one word");
+} packed_controller_event_t;
+_Static_assert(4u == sizeof(packed_controller_event_t),
+               "controller event is one word");
 
-/* Controller status (controller task -> telemetry). 25 bits.
+/* Controller status (controller task -> telemetry). 25 bits used.
  * Last barcode symbol: Code 39 index 0..43, 63 = none -> 6 bits. Last hump
- * height 0..255 mm -> 8 bits. */
-typedef union {
-    struct {
+ * height 0..255 mm -> 8 bits.
+ */
+typedef union
+{
+    struct
+    {
         uint32_t state          : STATE_BITS;
         uint32_t stop_reason    : STOP_BITS;
         uint32_t pending_nav    : NAV_BITS;
@@ -277,23 +347,104 @@ typedef union {
         uint32_t reserved       : 7;
     } f;
     uint32_t raw;
-} controller_status_t;
-_Static_assert(sizeof(controller_status_t) == 4, "controller_status_t must be one word");
+} packed_controller_status_t;
+_Static_assert(4u == sizeof(packed_controller_status_t),
+               "controller status is one word");
 
-/* ------------------------------------------------------------------------ */
-/* Single-word publish / read for records with ONE writer                    */
-/* ------------------------------------------------------------------------ */
-static inline void packed_publish(volatile uint32_t *shared, uint32_t value) {
-    *shared = value;                 /* one aligned 32-bit store: atomic */
+/* ---------------------------------------------------------------------- */
+/* Single-word publish / read for records with ONE writer                  */
+/* ---------------------------------------------------------------------- */
+
+/*!
+ * @brief Publish a packed record with one aligned 32-bit store (atomic).
+ *
+ * @param[out] p_shared  The shared word the readers load.
+ * @param[in]  value     The complete new record.
+ */
+static inline void
+packed_publish (volatile uint32_t * p_shared, uint32_t value)
+{
+    *p_shared = value;
 }
 
-static inline uint32_t packed_read(const volatile uint32_t *shared) {
-    return *shared;                  /* one aligned 32-bit load: atomic */
+/*!
+ * @brief Read a packed record with one aligned 32-bit load (atomic).
+ *
+ * @param[in] p_shared  The shared word to read.
+ *
+ * @return The record's raw word.
+ */
+static inline uint32_t
+packed_read (volatile uint32_t const * p_shared)
+{
+    return (*p_shared);
 }
 
-/* Saturating helpers used when quantising into a field. */
-static inline int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
-    return v < lo ? lo : (v > hi ? hi : v);
+/*!
+ * @brief Saturate a value into a range before quantising it into a field.
+ *
+ * @param[in] value  The value to limit.
+ * @param[in] low    The smallest allowed value.
+ * @param[in] high   The largest allowed value.
+ *
+ * @return value limited to low..high.
+ */
+static inline int32_t
+packed_clamp_i32 (int32_t value, int32_t low, int32_t high)
+{
+    int32_t result = value;
+
+    if (value < low)
+    {
+        result = low;
+    }
+    else if (value > high)
+    {
+        result = high;
+    }
+    else
+    {
+        /* Already in range. */
+    }
+
+    return (result);
+}
+
+/*!
+ * @brief Two's-complement bit pattern of a signed value, cut to a field.
+ *
+ * @param[in] value  The signed value (must already fit the field's range).
+ * @param[in] bits   The field width, 1..31.
+ *
+ * @return The low `bits` bits of value's two's-complement form.
+ */
+static inline uint32_t
+packed_to_field (int32_t value, uint8_t bits)
+{
+    uint32_t mask = (1u << bits) - 1u;
+
+    /* Cast: signed-to-unsigned conversion is defined (modulo 2^32). */
+    return (((uint32_t) value) & mask);
+}
+
+/*!
+ * @brief Read back a signed value stored by packed_to_field().
+ *
+ * @param[in] field  The field's bits, right-aligned.
+ * @param[in] bits   The field width, 1..31.
+ *
+ * @return The signed value, sign-extended from bit (bits - 1).
+ */
+static inline int32_t
+packed_sign_extend (uint32_t field, uint8_t bits)
+{
+    uint32_t sign  = 1u << (bits - 1u);
+    uint32_t value = field & ((1u << bits) - 1u);
+
+    /* Cast: both operands are below 2^31, so they fit int32_t exactly. */
+    return (((int32_t) (value ^ sign)) - ((int32_t) sign));
 }
 
 #endif /* PACKED_H */
+
+/*** end of file ***/

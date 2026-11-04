@@ -7,17 +7,22 @@ All application data uses the **minimum number of bits** for its valid range
 ## Packed records shared between tasks (one 32-bit word each)
 | Record | Writer | Bits used | Fields (bits) |
 |---|---|---|---|
-| `motion_cmd_t` | controller -> motion queue (length 1, overwrite) | 23 | left 11, right 11 (mm/s or duty %), mode 2 |
-| `motion_status_t` | motion task | 25 | left_mm_s 11, right_mm_s 11, left_stall 1, right_stall 1, calibrated 1 |
-| `line_status_t` | line task | 31 | edge 4, center 4, outer 4 (blackness 0..15), error 5 (-15..15, + = line LEFT), lost 1, last_side 1, crossing 1, junction 1, off_track 1, calibrated 1, seq 8 |
-| `barcode_result_t` | barcode task (in EVT_BARCODE) | 24 | c0/c1/c2 6 each (Code 39 index 0..43), length 2, command 3, valid 1 |
-| `obstacle_status_t` | scanner task | 18 | distance_cm 9 (511 = none), blocked 1, seq 8 |
-| `obstacle_profile_t` | scan result | 28 | distance 8, width 8 (cm), left/right edge 5 each (-45..45 deg in 5 deg), side_left 1, valid 1 |
-| `hump_result_t` | imu task (in EVT_HUMP) | 23 | peak_mm 8, length (4 mm units) 8, max_pitch 6, valid 1 |
-| `imu_status_t` | imu task | 27 | pitch 8 (0.5 deg), yaw_rate 10 (deg/s), accel 7 (1/16 g), available 1, on_ramp 1 |
-| `controller_status_t` | controller task | 25 | state 3, stop_reason 3, pending_nav 3, last_barcode 6, last_hump_mm 8, obstacle_pause 1, crossing_hold 1 |
-| `controller_event_t` | any task or ISR -> controller queue (16) | 32 | type 4, payload 28 |
-| fault mask `fault_mask_t` | any task / ISR | 8 | MOTOR_STALL, ENCODER, IMU, NO_ECHO, WIFI_LOST, MQTT_LOST, LINE_LOST, OFF_TRACK |
+| `packed_motion_cmd_t` | controller -> motion queue (length 1, overwrite) | 24 | left 11, right 11 (mm/s or duty %), mode 2 |
+| `packed_motion_status_t` | motion task | 25 | left_mm_s 11, right_mm_s 11, left_stall 1, right_stall 1, calibrated 1 |
+| `packed_line_status_t` | line task | 31 | edge 4, center 4, outer 4 (blackness 0..15), error 5 (-15..15, + = line LEFT), lost 1, last_side 1, crossing 1, junction 1, off_track 1, calibrated 1, seq 8 |
+| `packed_barcode_result_t` | barcode task (in EVT_BARCODE) | 24 | c0/c1/c2 6 each (Code 39 index 0..43), length 2, command 3, valid 1 |
+| `packed_obstacle_status_t` | scanner task | 18 | distance_cm 9 (511 = none), blocked 1, seq 8 |
+| `packed_obstacle_profile_t` | scan result | 28 | distance 8, width 8 (cm), left/right edge 5 each (-45..45 deg in 5 deg), side_left 1, valid 1 |
+| `packed_hump_result_t` | imu task (in EVT_HUMP) | 23 | peak_mm 8, length (4 mm units) 8, max_pitch 6, valid 1 |
+| `packed_imu_status_t` | imu task | 27 | pitch 8 (0.5 deg), yaw_rate 10 (deg/s), accel 7 (1/16 g), available 1, on_ramp 1 |
+| `packed_controller_status_t` | controller task | 25 | state 3, stop_reason 3, pending_nav 3, last_barcode 6, last_hump_mm 8, obstacle_pause 1, crossing_hold 1 |
+| `packed_controller_event_t` | any task or ISR -> controller queue (16) | 32 | type 4, payload 28 |
+| fault mask `packed_fault_mask_t` | any task / ISR | 8 | MOTOR_STALL, ENCODER, IMU, NO_ECHO, WIFI_LOST, MQTT_LOST, LINE_LOST, OFF_TRACK |
+
+Signed fields (speeds, line error, pitch, yaw rate) are stored as two's
+complement in **unsigned** bit-fields (BARR-C rule 5.3a forbids signed
+bit-fields): write them with `packed_to_field()` and read them with
+`packed_sign_extend()` (both in `rtos/packed.h`).
 
 Enums sized to their count: vehicle state 3 bits (6 states), nav command 3 (6),
 stop reason 3 (8), motion mode 2 (3), event type 4 (6).
@@ -27,15 +32,14 @@ stop reason 3 (8), motion mode 2 (3), event type 4 (6).
    single aligned 32-bit store (`packed_publish`); readers do one 32-bit load
    (`packed_read`). Both are single instructions on the Cortex-M0+.
 2. **The fault mask has several writers**: every set/clear happens inside
-   `critical_enter/exit` (interrupts masked; single core), see `rtos/faults.c`.
-3. **ISR -> task** only through FreeRTOS primitives: stream buffer (barcode edges),
+   `platform_critical_enter/exit` (interrupts masked; single core), see `rtos/faults.c`.
+3. **ISR -> task** only through FreeRTOS primitives:
    task notifications (echo width), `xQueueSendFromISR` (events). Exception: the
    encoder counts are written only by the encoder ISR and read with one 32-bit load.
 4. **Two-float calibration** values are copied under a critical section.
 5. **Shared hardware** (ADC, ultrasonic) is guarded by mutexes.
 
 ## ISR -> task element formats
-- Barcode edge (16 bits): bit 15 = level of the element that ended (1 = black), bits 0-14 = width in 8 us units (up to 262 ms).
 - Echo width (16 bits): microseconds, clamped to 65 ms.
 
 ## MQTT (binary; packed with explicit shifts in `frame.c`, MSB first)

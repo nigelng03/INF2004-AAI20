@@ -1,5 +1,7 @@
-/*
- * FreeRTOSConfig.h - robocar firmware.
+/** @file FreeRTOSConfig.h
+ *
+ * @brief FreeRTOS configuration for the robocar firmware.
+ *
  * Based on the Lab 5 configuration (single core, SMP off), with the kernel's
  * safety nets switched ON: configASSERT, stack-overflow checking and the
  * malloc-failed hook (all three report on USB serial and stop the motors).
@@ -83,7 +85,19 @@
 #define INCLUDE_xSemaphoreGetMutexHolder        1
 
 /* Kernel invariants are checked: a failure stops the motors and reports. */
-void robocar_assert_failed(const char *file, int line);
-#define configASSERT(x) do { if (!(x)) robocar_assert_failed(__FILE__, __LINE__); } while (0)
+#ifndef __ASSEMBLER__
+#include <stdint.h>
+void main_assert_failed(char const * p_file, int32_t line);
+#endif
+#define configASSERT(x)                                     \
+    do                                                      \
+    {                                                       \
+        if (!(x))                                           \
+        {                                                   \
+            main_assert_failed(__FILE__, __LINE__);         \
+        }                                                   \
+    } while (0)
 
 #endif /* FREERTOS_CONFIG_H */
+
+/*** end of file ***/

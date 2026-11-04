@@ -7,16 +7,15 @@ C (Pico SDK 2.x) + **FreeRTOS V11** (kernel as a submodule in `lib/FreeRTOS-Kern
 ## Tasks and interrupts
 | Task / ISR | Prio | Period | Folder | Publishes (bit-packed, see `interfaces.md`) |
 |---|---|---|---|---|
-| `motion` | 5 | 20 ms | `subsystems/buddy2_motion_control` | `motion_status_t`; PID per wheel, stall detection |
-| `line` | 4 | 10 ms | `subsystems/buddy3_line_barcode` | `line_status_t`; `EVT_JUNCTION` |
-| `control` | 4 | 10 ms | `vehicle_controller` | `controller_status_t`; motion commands |
-| `scanner` | 3 | 60 ms | `subsystems/buddy5_obstacle_avoidance` | `obstacle_status_t` |
-| `imu` | 3 | 20 ms | `subsystems/buddy4_imu_terrain` | `imu_status_t`; `EVT_HUMP`, `EVT_COLLISION` |
-| `barcode` | 2 | on data | `subsystems/buddy3_line_barcode` | `EVT_BARCODE` |
+| `motion` | 5 | 20 ms | `subsystems/buddy2_motion_control` | `packed_motion_status_t`; PID per wheel, stall detection |
+| `line` | 4 | 10 ms | `subsystems/buddy3_line_barcode` | `packed_line_status_t`; `EVT_JUNCTION` |
+| `control` | 4 | 10 ms | `vehicle_controller` | `packed_controller_status_t`; motion commands |
+| `scanner` | 3 | 60 ms | `subsystems/buddy5_obstacle_avoidance` | `packed_obstacle_status_t` |
+| `imu` | 3 | 20 ms | `subsystems/buddy4_imu_terrain` | `packed_imu_status_t`; `EVT_HUMP`, `EVT_COLLISION` |
+| `barcode` | 2 | 2 ms | `subsystems/buddy3_line_barcode` | `EVT_BARCODE` (samples the barcode sensor's ADC, bins by encoder count, decodes) |
 | `telemetry` | 1 | 50 ms | `subsystems/buddy1_wifi_telemetry` | MQTT binary frames |
-| `console` | 1 | 50 ms | `rtos` | USB diagnostics (`s`, `r`, `w`) |
+| `console` | 1 | 50 ms | `rtos` | USB diagnostics (`s`, `r`, `w`, `b`, `d`, `c`); `t` posts `EVT_TEST_DRIVE` (or press GP20 + GP21 together) |
 | encoder ISR | - | edges | `motion.c` | 32-bit wheel counts |
-| barcode ISR | - | edges | `barcode.c` | 16-bit packed elements -> stream buffer |
 | echo ISR | - | edges | `scanner.c` | 16-bit pulse width -> task notification |
 
 `drivers/board/gpio_irq.c` owns the single GPIO IRQ callback the SDK allows per core
@@ -25,7 +24,7 @@ and routes each pin to its driver.
 ## Data flow
 ```
  IR sensors --ADC--> line task --line_status--> \
- barcode ISR --stream buf--> barcode task --EVT--> \
+ IR sensor --ADC--> barcode task --EVT--> \
  echo ISR --notify--> scanner task --obstacle_status--> > control task --motion_cmd--> motion task --PWM--> motors
  IMU (soft I2C) --> imu task --imu_status / EVT--> /                     ^ encoder ISR counts
  MQTT cmd --> telemetry task --EVT_REMOTE_CMD--> /

@@ -1,20 +1,28 @@
-/*
- * storage.h - calibrations kept in the last 4 KB flash sector (survive power-off).
+/** @file storage.h
+ *
+ * @brief Calibrations kept in the last 4 KB flash sector, so they survive
+ * power-off and reflashing.
  */
+
 #ifndef STORAGE_H
 #define STORAGE_H
 
 #include <stdbool.h>
 #include "line_logic.h"
+#include "packed.h"
 
-typedef struct {
-    line_calib_t line;
-    float mm_per_count;
-    float track_width_mm;
-    bool motion_calibrated;
-} stored_calibration_t;
+/* What is saved in flash. Written and read only by this firmware. */
+typedef struct
+{
+    line_logic_calib_t line;
+    float32_t          mm_per_count;
+    float32_t          track_width_mm;
+    bool               motion_calibrated;
+} storage_calibration_t;
 
-bool storage_load(stored_calibration_t *out);         /* false = nothing valid stored */
-bool storage_save(const stored_calibration_t *in);
+bool storage_load(storage_calibration_t * p_out);
+bool storage_save(storage_calibration_t const * p_in);
 
-#endif
+#endif /* STORAGE_H */
+
+/*** end of file ***/

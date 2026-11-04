@@ -1,54 +1,123 @@
-#include "hump.h"
+/** @file hump.c
+ *
+ * @brief Hump detector: integrates sin(pitch) over the distance driven.
+ */
+
 #include <math.h>
+#include "hump.h"
 
-#define DEG2RAD 0.017453292f
+#define DEG2RAD        0.017453292f
+#define ROUND_HALF     0.5f
+#define LENGTH_UNIT_MM 4.0f
+#define BYTE_MAX       255
+#define PITCH_MAX      63
 
-void hump_init(hump_detector_t *h, float start_deg, float end_deg, float settle_mm) {
-    h->start_deg = start_deg;
-    h->end_deg = end_deg;
-    h->settle_mm = settle_mm;
-    h->active = false;
-    h->have_last = false;
-    h->last_dist = h->height_mm = h->peak_mm = h->max_pitch = 0.0f;
-    h->start_dist = h->flat_mm = 0.0f;
+/*!
+ * @brief Reset a detector.
+ *
+ * @param[out] p_hump     The detector.
+ * @param[in]  start_deg  |pitch| that starts an event.
+ * @param[in]  end_deg    |pitch| below which the car counts as level.
+ * @param[in]  settle_mm  Level distance that ends an event.
+ */
+void
+hump_init (hump_detector_t * p_hump, float32_t start_deg, float32_t end_deg,
+           float32_t settle_mm)
+{
+    p_hump->start_deg  = start_deg;
+    p_hump->end_deg    = end_deg;
+    p_hump->settle_mm  = settle_mm;
+    p_hump->active     = false;
+    p_hump->have_last  = false;
+    p_hump->last_dist  = 0.0f;
+    p_hump->height_mm  = 0.0f;
+    p_hump->peak_mm    = 0.0f;
+    p_hump->max_pitch  = 0.0f;
+    p_hump->start_dist = 0.0f;
+    p_hump->flat_mm    = 0.0f;
+    p_hump->max_up     = 0.0f;
+    p_hump->max_down   = 0.0f;
 }
 
-hump_result_t hump_update(hump_detector_t *h, float pitch_deg, float distance_mm) {
-    hump_result_t out = { .raw = 0 };
-    float ds = h->have_last ? distance_mm - h->last_dist : 0.0f;
-    h->last_dist = distance_mm;
-    h->have_last = true;
+/*!
+ * @brief Feed one sample.
+ *
+ * @param[in,out] p_hump       The detector.
+ * @param[in]     pitch_deg    Pitch now (+ = nose up).
+ * @param[in]     distance_mm  Distance driven now.
+ *
+ * @return A packed result with .f.valid = 1 when a hump has just ended.
+ */
+packed_hump_result_t
+hump_update (hump_detector_t * p_hump, float32_t pitch_deg,
+             float32_t distance_mm)
+{
+    packed_hump_result_t result  = { .raw = 0u };
+    float32_t            step_mm = p_hump->have_last
+                                   ? (distance_mm - p_hump->last_dist) : 0.0f;
+    float32_t            tilt    = fabsf(pitch_deg);
+    bool                 b_level = (tilt < p_hump->end_deg);
 
-    if (!h->active) {
-        if (fabsf(pitch_deg) < h->start_deg) {
-            return out;
-        }
-        h->active = true;
-        h->height_mm = h->peak_mm = h->max_pitch = h->flat_mm = 0.0f;
-        h->max_up = h->max_down = 0.0f;
-        h->start_dist = distance_mm - ds;
-    }
-    h->height_mm += sinf(pitch_deg * DEG2RAD) * ds;
-    if (h->height_mm > h->peak_mm) h->peak_mm = h->height_mm;
-    if (fabsf(pitch_deg) > h->max_pitch) h->max_pitch = fabsf(pitch_deg);
-    if (pitch_deg > h->max_up) h->max_up = pitch_deg;
-    if (-pitch_deg > h->max_down) h->max_down = -pitch_deg;
+    p_hump->last_dist = distance_mm;
+    p_hump->have_last = true;
 
-    if (fabsf(pitch_deg) < h->end_deg) {
-        h->flat_mm += fabsf(ds);
-        if (h->flat_mm >= h->settle_mm) {
-            h->active = false;
-            if (h->max_up < h->start_deg || h->max_down < h->start_deg) {
-                return out;                /* one-sided tilt: an acceleration, not a hump */
-            }
-            float length = fabsf(distance_mm - h->start_dist) - h->flat_mm;
-            out.f.peak_mm = (uint32_t)clamp_i32((int32_t)(h->peak_mm + 0.5f), 0, 255);
-            out.f.length_4mm = (uint32_t)clamp_i32((int32_t)(length / 4.0f + 0.5f), 0, 255);
-            out.f.max_pitch = (uint32_t)clamp_i32((int32_t)(h->max_pitch + 0.5f), 0, 63);
-            out.f.valid = 1;
-        }
-    } else {
-        h->flat_mm = 0.0f;
+    if ((!p_hump->active) && (tilt >= p_hump->start_deg))
+    {
+        p_hump->active     = true;
+        p_hump->height_mm  = 0.0f;
+        p_hump->peak_mm    = 0.0f;
+        p_hump->max_pitch  = 0.0f;
+        p_hump->flat_mm    = 0.0f;
+        p_hump->max_up     = 0.0f;
+        p_hump->max_down   = 0.0f;
+        p_hump->start_dist = distance_mm - step_mm;
     }
-    return out;
+
+    if (p_hump->active)
+    {
+        p_hump->height_mm += sinf(pitch_deg * DEG2RAD) * step_mm;
+        p_hump->peak_mm    = fmaxf(p_hump->peak_mm, p_hump->height_mm);
+        p_hump->max_pitch  = fmaxf(p_hump->max_pitch, tilt);
+        p_hump->max_up     = fmaxf(p_hump->max_up, pitch_deg);
+        p_hump->max_down   = fmaxf(p_hump->max_down, -pitch_deg);
+
+        if (b_level)
+        {
+            p_hump->flat_mm += fabsf(step_mm);
+        }
+        else
+        {
+            p_hump->flat_mm = 0.0f;
+        }
+    }
+
+    if ((p_hump->active) && b_level
+        && (p_hump->flat_mm >= p_hump->settle_mm))
+    {
+        p_hump->active = false;
+
+        /* A one-sided tilt is an acceleration, not a hump. */
+        if ((p_hump->max_up >= p_hump->start_deg)
+            && (p_hump->max_down >= p_hump->start_deg))
+        {
+            float32_t length = fabsf(distance_mm - p_hump->start_dist)
+                               - p_hump->flat_mm;
+
+            /* Casts: rounded peak, clamped to the 8-bit field. */
+            result.f.peak_mm    = (uint32_t) packed_clamp_i32(
+                (int32_t) (p_hump->peak_mm + ROUND_HALF), 0, BYTE_MAX);
+            /* Casts: rounded length in 4 mm units, clamped to 8 bits. */
+            result.f.length_4mm = (uint32_t) packed_clamp_i32(
+                (int32_t) ((length / LENGTH_UNIT_MM) + ROUND_HALF), 0,
+                BYTE_MAX);
+            /* Casts: rounded pitch, clamped to the 6-bit field. */
+            result.f.max_pitch  = (uint32_t) packed_clamp_i32(
+                (int32_t) (p_hump->max_pitch + ROUND_HALF), 0, PITCH_MAX);
+            result.f.valid      = 1u;
+        }
+    }
+
+    return (result);
 }
+
+/*** end of file ***/

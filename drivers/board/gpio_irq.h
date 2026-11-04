@@ -1,17 +1,25 @@
-/*
- * gpio_irq.h - the Pico SDK allows one GPIO interrupt callback per core, so this
+/** @file gpio_irq.h
+ *
+ * @brief The Pico SDK allows one GPIO interrupt callback per core, so this
  * module owns it and routes each pin's edges to the right driver ISR:
- * encoders (motion.c), barcode edges (barcode.c), ultrasonic echo (scanner.c).
+ * encoders (motion.c), barcode edges (barcode.c), ultrasonic echo
+ * (scanner.c).
  */
+
 #ifndef GPIO_IRQ_H
 #define GPIO_IRQ_H
 
 #include <stdint.h>
 #include "pico/types.h"
 
-typedef void (*gpio_isr_t)(uint gpio, uint32_t events);
+/* An edge handler. The parameter types are fixed by the Pico SDK callback
+ * (the SDK's 'uint'), see docs/coding_standard.md.
+ */
+typedef void (*gpio_irq_handler_t)(uint gpio, uint32_t events);
 
-/* Register a handler for one pin and enable the given edge events. */
-void gpio_irq_attach(uint gpio, uint32_t events, gpio_isr_t handler);
+void gpio_irq_attach(uint gpio, uint32_t events,
+                     gpio_irq_handler_t p_handler);
 
-#endif
+#endif /* GPIO_IRQ_H */
+
+/*** end of file ***/

@@ -1,115 +1,539 @@
+/** @file barcode.c
+ *
+ * @brief Buddy 3: barcode capture task (analog sensor, binned by encoder
+ * count), decoding and the letter -> command table.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
 #include "barcode.h"
 #include "FreeRTOS.h"
-#include "stream_buffer.h"
 #include "task.h"
+#include "barcode_scan.h"
 #include "code39.h"
 #include "config.h"
 #include "controller.h"
-#include "gpio_irq.h"
-#include "hardware/gpio.h"
-#include "hardware/timer.h"
+#include "line.h"
+#include "motion.h"
+#include "platform.h"
 
-#define MAX_ELEMENTS 96
+#define HISTORY            256u    /* Readings kept from before a trigger. */
+#define PRE_BINS           128u    /* 40 mm kept before the first dark;    */
+                                   /* 285 mm after it (a large print is    */
+                                   /* 300 mm with its margins).            */
+#define BASELINE_SHIFT     4u      /* White level kept x16.                */
+#define BASELINE_UP        6u      /* Rises 1/64 per sample...             */
+#define BASELINE_DOWN      3u      /* ...falls 1/8 per sample.             */
+#define HITS_MAX           0xFFFFu
+#define MIN_SAVED_PEAKS    2u      /* Keep captures with 2+ dark peaks.    */
+#define POST_WAIT_MS       5000u   /* Longest wait to hand over a result.  */
+#define TIME_BIN_SAMPLES   6u      /* Fallback: one bin per 12 ms (12 s).  */
+#define MIN_MOVED_COUNTS   20      /* Less = the wheels did not turn.      */
+#define BARCODE_STACK_WORDS 1024u
 
-static StreamBufferHandle_t g_edges;
-static volatile uint32_t g_last_edge_us;   /* ISR writes, ISR reads */
-static volatile bool g_busy;
+/* One row of the letter -> command table. */
+typedef struct
+{
+    char             letter;
+    packed_nav_cmd_t command;
+} barcode_map_t;
 
-static void barcode_isr(uint gpio, uint32_t events) {
-    (void)gpio;
-    uint32_t now = time_us_32();
-    uint32_t width_8us = (now - g_last_edge_us) >> 3;
-    g_last_edge_us = now;
-    /* A rising edge ends a low element; a falling edge ends a high element. */
-    uint16_t ended_level = (events & GPIO_IRQ_EDGE_RISE) ? 0u : 1u;
-    if (width_8us > 0x7FFF) width_8us = 0x7FFF;
-    uint16_t packed = (uint16_t)((ended_level << 15) | width_8us);
-    BaseType_t woken = pdFALSE;
-    xStreamBufferSendFromISR(g_edges, &packed, sizeof packed, &woken);
-    portYIELD_FROM_ISR(woken);
+/* One reading from before a trigger. */
+typedef struct
+{
+    int32_t  position;            /* Encoder count. */
+    uint16_t value;               /* ADC reading.   */
+} barcode_sample_t;
+
+static barcode_map_t const g_commands[] =
+{
+    {BARCODE_LETTER_LEFT, NAV_LEFT},
+    {BARCODE_LETTER_RIGHT, NAV_RIGHT},
+    {BARCODE_LETTER_STRAIGHT, NAV_STRAIGHT},
+    {BARCODE_LETTER_UTURN, NAV_UTURN}
+};
+
+static volatile bool  gb_busy;
+
+/* Capture state: only the barcode task uses these. */
+static uint32_t         g_sums[BARCODE_SCAN_MAX_BINS];
+static uint16_t         g_hits[BARCODE_SCAN_MAX_BINS];
+static uint16_t         g_bins[BARCODE_SCAN_MAX_BINS];
+static barcode_sample_t g_history[HISTORY];
+static uint32_t         g_history_next;
+static uint32_t         g_history_count;
+static int32_t          g_origin;     /* Encoder count of bin 0. */
+static uint32_t         g_time_sums[BARCODE_SCAN_MAX_BINS];
+static uint32_t         g_samples;    /* Readings in this capture.  */
+static int32_t          g_lowest;     /* Encoder range seen.        */
+static int32_t          g_highest;
+static bool             gb_by_time;   /* Last capture used time.    */
+
+/* The last capture, for the USB console ('b', 'd'). Written by the barcode
+ * task, read by the console task: both copy it in a critical section.
+ */
+static uint16_t              g_last_bins[BARCODE_SCAN_MAX_BINS];
+static uint16_t              g_last_count;
+static barcode_scan_result_t g_last_scan;
+static uint32_t              g_last_result;
+static bool                  gb_last_by_time;
+
+static void     barcode_task(void * p_arg);
+static void     barcode_start_capture(int32_t position);
+static void     barcode_remember(int32_t position, int32_t value);
+static void     barcode_add(int32_t position, int32_t value);
+static uint16_t barcode_build_bins(void);
+static uint16_t barcode_build_distance_bins(void);
+static void     barcode_finish_capture(void);
+static void     barcode_save_last(uint16_t count,
+                                  barcode_scan_result_t const * p_scan,
+                                  packed_barcode_result_t result);
+static int32_t  barcode_position(void);
+
+/*!
+ * @brief Nothing to set up: the sensor's ADC pin belongs to line_init().
+ */
+void
+barcode_init (void)
+{
+    gb_busy        = false;
+    g_last_count   = 0u;
+    g_last_result  = 0u;
 }
 
-void barcode_init(void) {
-    gpio_init(BARCODE_GP);
-    gpio_set_dir(BARCODE_GP, GPIO_IN);
-    g_edges = xStreamBufferCreate(MAX_ELEMENTS * sizeof(uint16_t), sizeof(uint16_t));
-    configASSERT(g_edges);
+/*!
+ * @brief Start the barcode task.
+ */
+void
+barcode_start_task (void)
+{
+    BaseType_t result = xTaskCreate(barcode_task, "barcode",
+                                    BARCODE_STACK_WORDS, NULL, PRIO_BARCODE,
+                                    NULL);
+
+    configASSERT(pdPASS == result);
 }
 
-bool barcode_busy(void) {
-    return g_busy;
+/*!
+ * @brief Is a barcode capture in progress?
+ *
+ * @return true while capturing.
+ */
+bool
+barcode_busy (void)
+{
+    return (gb_busy);
 }
 
-/* What each decoded letter means is not known yet (ask the course). Only single
- * letters L/R/S/U/X are mapped; the track's "Z" and "Y" are reported only. */
-nav_cmd_t barcode_command_for(const barcode_result_t *r) {
-    if (!r->f.valid || r->f.length != 1) return NAV_NONE;
-    switch (code39_char((uint8_t)r->f.c0)) {
-        case 'L': return NAV_LEFT;
-        case 'R': return NAV_RIGHT;
-        case 'S': return NAV_STRAIGHT;
-        case 'U': return NAV_UTURN;
-        case 'X': return NAV_STOP;
-        default:  return NAV_NONE;
-    }
-}
+/*!
+ * @brief Map a decoded barcode to a navigation command.
+ *
+ * The letters are set in config.h (BARCODE_LETTER_*). Any other letter (for
+ * example the track's 'Y') maps to NAV_NONE: it is reported, not acted on.
+ *
+ * @param[in] p_result  The decoded barcode.
+ *
+ * @return The command, or NAV_NONE.
+ */
+packed_nav_cmd_t
+barcode_command_for (packed_barcode_result_t const * p_result)
+{
+    packed_nav_cmd_t command = NAV_NONE;
 
-static void decode_and_post(uint16_t *elems, uint16_t n) {
-    /* Build widths starting at the first black bar; drop the idle gap before it. */
-    uint16_t widths[MAX_ELEMENTS];
-    uint16_t count = 0;
-    bool started = false;
-    for (uint16_t i = 0; i < n; i++) {
-        bool black = (elems[i] >> 15) == BARCODE_BLACK_LEVEL;
-        if (!started && !black) continue;
-        started = true;
-        widths[count++] = (uint16_t)(elems[i] & 0x7FFF);  /* stays in 8 us units:   */
-    }                                                     /* decoding uses ratios  */
-    if (count % 2 == 0 && count > 0) count--;       /* must end on a bar */
-    count = code39_merge_glitches(widths, count, BARCODE_MIN_ELEMENT_US / 8u);
-    if (count < 9) return;                           /* a line crossing or noise */
+    if ((0u != p_result->f.valid) && (1u == p_result->f.length))
+    {
+        /* Cast: c0 is a 6-bit field, so it fits uint8_t. */
+        char letter = code39_char((uint8_t) p_result->f.c0);
 
-    uint8_t symbols[3];
-    int len = code39_decode(widths, count, BARCODE_MIN_RATIO_X10, symbols, 3);
-    barcode_result_t r = { .raw = 0 };
-    if (len >= 1) {
-        r.f.valid = 1;
-        r.f.length = (uint32_t)len;
-        r.f.c0 = symbols[0];
-        r.f.c1 = len > 1 ? symbols[1] : CODE39_NO_SYMBOL;
-        r.f.c2 = len > 2 ? symbols[2] : CODE39_NO_SYMBOL;
-        r.f.command = barcode_command_for(&r);
-    }
-    controller_event_t e = { .raw = 0 };
-    e.f.type = EVT_BARCODE;
-    e.f.payload = r.raw & 0x0FFFFFFFu;               /* 24 bits used */
-    controller_post_event(e);
-}
-
-static void barcode_task(void *arg) {
-    (void)arg;
-    uint16_t elems[MAX_ELEMENTS];
-    uint16_t n = 0;
-    /* The ISR calls FreeRTOS, so only enable it once the scheduler is running. */
-    g_last_edge_us = time_us_32();
-    gpio_irq_attach(BARCODE_GP, GPIO_IRQ_EDGE_RISE | GPIO_IRQ_EDGE_FALL, barcode_isr);
-    for (;;) {
-        uint16_t e;
-        size_t got = xStreamBufferReceive(g_edges, &e, sizeof e,
-                                          n ? pdMS_TO_TICKS(BARCODE_QUIET_MS) : portMAX_DELAY);
-        if (got == sizeof e) {
-            g_busy = true;
-            if (n < MAX_ELEMENTS) elems[n++] = e;
-            continue;
+        for (uint32_t index = 0u;
+             index < (sizeof(g_commands) / sizeof(g_commands[0])); index++)
+        {
+            if (g_commands[index].letter == letter)
+            {
+                command = g_commands[index].command;
+            }
         }
-        /* quiet: the element still in progress is the trailing white, not needed */
-        decode_and_post(elems, n);
-        n = 0;
-        g_busy = false;
+    }
+
+    return (command);
+}
+
+/*!
+ * @brief Was the last capture measured by time (the wheels did not turn,
+ * for example when the car slid over the sheet in a hand test)?
+ *
+ * @return true if it was binned by time instead of by encoder count.
+ */
+bool
+barcode_last_by_time (void)
+{
+    return (gb_last_by_time);
+}
+
+/*!
+ * @brief Copy the last capture (for the USB console).
+ *
+ * @param[out] p_bins     Receives the readings, one per encoder count.
+ * @param[in]  max_count  Room in p_bins.
+ * @param[out] p_scan     Receives what the decoder found.
+ * @param[out] p_result   Receives the decode result (.f.valid = 0 if the
+ *                        capture did not decode).
+ *
+ * @return The number of readings copied (0 = nothing captured yet).
+ */
+uint16_t
+barcode_get_last (uint16_t * p_bins, uint16_t max_count,
+                  barcode_scan_result_t * p_scan,
+                  packed_barcode_result_t * p_result)
+{
+    platform_critical_t saved = platform_critical_enter();
+    uint16_t            count = (g_last_count < max_count) ? g_last_count
+                                                           : max_count;
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        p_bins[index] = g_last_bins[index];
+    }
+
+    *p_scan       = g_last_scan;
+    p_result->raw = g_last_result;
+    platform_critical_exit(saved);
+
+    return (count);
+}
+
+/*!
+ * @brief The barcode task: sample, follow the white level, capture by
+ * distance, decode.
+ *
+ * @param[in] p_arg  Unused.
+ */
+static void
+barcode_task (void * p_arg)
+{
+    /* Casts: the config constants are small and positive. */
+    int32_t const trigger    = (int32_t) BARCODE_TRIGGER;
+    int32_t const end_counts = (int32_t) BARCODE_END_COUNTS;
+    TickType_t    wake       = xTaskGetTickCount();
+    /* Cast: a 12-bit reading, signed for the level arithmetic. */
+    int32_t       value      = (int32_t) line_read_outer();
+    int32_t       white_x16  = value * (1 << BASELINE_SHIFT);
+    int32_t       last_dark  = 0;
+    uint32_t      quiet_ms   = 0u;
+
+    (void) p_arg;
+
+    for (;;)
+    {
+        int32_t position;
+        int32_t white;
+
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(BARCODE_SAMPLE_MS));
+        position = barcode_position();
+        /* Cast: a 12-bit reading, signed for the level arithmetic. */
+        value    = (int32_t) line_read_outer();
+        white    = white_x16 / (1 << BASELINE_SHIFT);
+
+        if (!gb_busy)
+        {
+            barcode_remember(position, value);
+
+            if (value > (white + trigger))
+            {
+                barcode_start_capture(position);
+                last_dark = position;
+                quiet_ms  = 0u;
+            }
+            else if (value < (white + (trigger / 2)))
+            {
+                /* Follow the white level: quickly down, slowly up. */
+                int32_t step = (value * (1 << BASELINE_SHIFT)) - white_x16;
+
+                white_x16 += (step < 0) ? (step / (1 << BASELINE_DOWN))
+                                        : (step / (1 << BASELINE_UP));
+            }
+            else
+            {
+                /* Grey: neither a trigger nor white. */
+            }
+        }
+        else
+        {
+            bool const b_dark = (value > (white + (trigger / 2)));
+
+            barcode_add(position, value);
+            last_dark = b_dark ? position : last_dark;
+            quiet_ms  = b_dark ? 0u : (quiet_ms + BARCODE_SAMPLE_MS);
+
+            /* End 50 mm past the last dark spot, or (car stopped, or a
+             * hand test where the wheels slide) after a quiet time.
+             */
+            if ((abs(position - last_dark) >= end_counts)
+                || (quiet_ms >= BARCODE_QUIET_MS))
+            {
+                barcode_finish_capture();
+            }
+        }
     }
 }
 
-void barcode_start_task(void) {
-    BaseType_t ok = xTaskCreate(barcode_task, "barcode", 1024, NULL, PRIO_BARCODE, NULL);
-    configASSERT(ok == pdPASS);
+/*!
+ * @brief Keep a reading in the pre-trigger history.
+ *
+ * @param[in] position  Encoder count.
+ * @param[in] value     ADC reading.
+ */
+static void
+barcode_remember (int32_t position, int32_t value)
+{
+    g_history[g_history_next].position = position;
+    /* Cast: a 12-bit reading. */
+    g_history[g_history_next].value    = (uint16_t) value;
+    g_history_next  = (g_history_next + 1u) % HISTORY;
+    g_history_count = (g_history_count < HISTORY) ? (g_history_count + 1u)
+                                                  : HISTORY;
 }
+
+/*!
+ * @brief Begin a capture starting PRE_BINS before this position (the car
+ * drives forwards, so the counts rise), replaying the history.
+ *
+ * @param[in] position  Encoder count at the trigger.
+ */
+static void
+barcode_start_capture (int32_t position)
+{
+    /* Cast: PRE_BINS = 128 fits int32_t. */
+    g_origin = position - (int32_t) PRE_BINS;
+
+    for (uint32_t index = 0u; index < BARCODE_SCAN_MAX_BINS; index++)
+    {
+        g_sums[index]      = 0u;
+        g_hits[index]      = 0u;
+        g_time_sums[index] = 0u;
+    }
+
+    g_samples = 0u;
+    g_lowest  = position;
+    g_highest = position;
+
+    for (uint32_t step = 0u; step < g_history_count; step++)
+    {
+        uint32_t slot = ((g_history_next + HISTORY) - g_history_count + step)
+                        % HISTORY;
+
+        barcode_add(g_history[slot].position, g_history[slot].value);
+    }
+
+    g_history_count = 0u;
+    gb_busy         = true;
+}
+
+/*!
+ * @brief Add one reading to its encoder-count bin.
+ *
+ * @param[in] position  Encoder count.
+ * @param[in] value     ADC reading.
+ */
+static void
+barcode_add (int32_t position, int32_t value)
+{
+    int32_t const  bin  = position - g_origin;
+    uint32_t const slot = g_samples / TIME_BIN_SAMPLES;
+
+    if (slot < BARCODE_SCAN_MAX_BINS)
+    {
+        /* Cast: a 12-bit reading, never negative. */
+        g_time_sums[slot] += (uint32_t) value;
+        g_samples++;
+    }
+
+    g_lowest  = (position < g_lowest) ? position : g_lowest;
+    g_highest = (position > g_highest) ? position : g_highest;
+
+    /* Cast: the bin is checked to be inside the array first. */
+    if ((bin >= 0) && (bin < (int32_t) BARCODE_SCAN_MAX_BINS)
+        && (g_hits[bin] < HITS_MAX))
+    {
+        /* Cast: a 12-bit reading, never negative. */
+        g_sums[bin] += (uint32_t) value;
+        g_hits[bin]++;
+    }
+}
+
+/*!
+ * @brief Turn the capture into one reading per bin: by encoder count, or
+ * by time if the wheels did not turn.
+ *
+ * @return The number of bins in g_bins.
+ */
+static uint16_t
+barcode_build_bins (void)
+{
+    uint16_t result = 0u;
+
+    gb_by_time = ((g_highest - g_lowest) < MIN_MOVED_COUNTS);
+
+    if (gb_by_time)
+    {
+        uint32_t const full = g_samples / TIME_BIN_SAMPLES;
+
+        for (uint32_t index = 0u; index < full; index++)
+        {
+            /* Cast: an average of 12-bit readings. */
+            g_bins[index] = (uint16_t) (g_time_sums[index] / TIME_BIN_SAMPLES);
+        }
+
+        /* Cast: at most BARCODE_SCAN_MAX_BINS. */
+        result = (uint16_t) full;
+    }
+    else
+    {
+        result = barcode_build_distance_bins();
+    }
+
+    return (result);
+}
+
+/*!
+ * @brief Average the encoder-count bins and fill the gaps (counts skipped at
+ * speed) by straight lines between their neighbours.
+ *
+ * @return The number of bins in g_bins (from the first to the last one
+ *         that has a reading), 0 if none.
+ */
+static uint16_t
+barcode_build_distance_bins (void)
+{
+    uint32_t first = BARCODE_SCAN_MAX_BINS;
+    uint32_t last  = 0u;
+    uint32_t count = 0u;
+    uint32_t known = 0u;          /* Last bin that had a reading. */
+
+    for (uint32_t index = 0u; index < BARCODE_SCAN_MAX_BINS; index++)
+    {
+        if (0u != g_hits[index])
+        {
+            first = (first > index) ? index : first;
+            last  = index;
+        }
+    }
+
+    for (uint32_t index = first; index <= last; index++)
+    {
+        if (0u != g_hits[index])
+        {
+            /* Cast: an average of 12-bit readings. */
+            g_bins[count] = (uint16_t) (g_sums[index] / g_hits[index]);
+
+            for (uint32_t gap = known + 1u; (index > first) && (gap < index);
+                 gap++)
+            {
+                /* Casts: 12-bit readings, signed for the slope. */
+                int32_t const start = (int32_t) g_bins[known - first];
+                int32_t const end   = (int32_t) g_bins[count];
+                /* Casts: bin distances below 1024. */
+                int32_t const part  = (int32_t) (gap - known);
+                int32_t const whole = (int32_t) (index - known);
+
+                /* Cast: a value between two 12-bit readings. */
+                g_bins[gap - first] = (uint16_t) (start + (((end - start)
+                                                            * part) / whole));
+            }
+
+            known = index;
+        }
+
+        count++;
+    }
+
+    /* Cast: at most BARCODE_SCAN_MAX_BINS. */
+    return ((first <= last) ? (uint16_t) count : 0u);
+}
+
+/*!
+ * @brief End the capture: decode it, post it if it looked like a barcode,
+ * keep it for the console.
+ */
+static void
+barcode_finish_capture (void)
+{
+    barcode_scan_result_t     scan;
+    packed_barcode_result_t   result = { .raw = 0u };
+    packed_controller_event_t event  = { .raw = 0u };
+    uint16_t const            count  = barcode_build_bins();
+
+    if (barcode_scan_decode(g_bins, count, &scan))
+    {
+        result.f.valid   = 1u;
+        result.f.length  = 1u;
+        result.f.c0      = code39_index(scan.letter);
+        result.f.c1      = CODE39_NO_SYMBOL;
+        result.f.c2      = CODE39_NO_SYMBOL;
+        result.f.command = barcode_command_for(&result);
+    }
+
+    if (scan.strong_peaks >= BARCODE_MIN_PEAKS)
+    {
+        event.f.type    = EVT_BARCODE;
+        event.f.payload = result.raw & EVENT_PAYLOAD_MASK;   /* 24 bits. */
+
+        /* A barcode must not be lost: wait for room if the controller is
+         * busy in a blocking move (its queue can fill meanwhile).
+         */
+        if (!controller_post_event_wait(event, POST_WAIT_MS))
+        {
+            printf("BARCODE result lost: controller queue full\n");
+        }
+    }
+
+    if (scan.strong_peaks >= MIN_SAVED_PEAKS)
+    {
+        barcode_save_last(count, &scan, result);
+    }
+
+    gb_busy = false;
+}
+
+/*!
+ * @brief Keep a copy of a capture for barcode_get_last().
+ *
+ * @param[in] count   Number of bins in g_bins.
+ * @param[in] p_scan  What the decoder found.
+ * @param[in] result  The decode result.
+ */
+static void
+barcode_save_last (uint16_t count, barcode_scan_result_t const * p_scan,
+                   packed_barcode_result_t result)
+{
+    platform_critical_t saved = platform_critical_enter();
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        g_last_bins[index] = g_bins[index];
+    }
+
+    g_last_count    = count;
+    g_last_scan     = *p_scan;
+    g_last_result   = result.raw;
+    gb_last_by_time = gb_by_time;
+    platform_critical_exit(saved);
+}
+
+/*!
+ * @brief Distance along the barcode: the mean of the two wheel counts.
+ *
+ * @return Encoder counts (0.32 mm each).
+ */
+static int32_t
+barcode_position (void)
+{
+    int32_t left;
+    int32_t right;
+
+    motion_get_counts(&left, &right);
+
+    return ((left + right) / 2);
+}
+
+/*** end of file ***/

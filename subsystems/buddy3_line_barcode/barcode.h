@@ -1,23 +1,37 @@
-/*
- * barcode.h - Buddy 3: barcode capture and decoding on the outer IR sensor's D0.
+/** @file barcode.h
  *
- * ISR -> task: every edge is packed into 16 bits
- *     bit 15     level of the element that just ENDED (1 = black bar)
- *     bits 0-14  its width in 8 us units (0..32767 -> up to 262 ms; a 9 mm wide
- *                bar at 35 mm/s still fits)
- * and sent through a FreeRTOS stream buffer (built for one ISR writer and one
- * task reader). After BARCODE_QUIET_MS without edges the task decodes the
- * element list (code39.c) and posts an EVT_BARCODE to the controller.
+ * @brief Buddy 3: barcode capture on the L-bracket IR sensor's analog
+ * output, decoding (barcode_scan.c) and the letter -> command table.
+ *
+ * The task samples the sensor every BARCODE_SAMPLE_MS. When the reading
+ * rises BARCODE_TRIGGER above the white level it starts a capture: each
+ * reading is added to the bin of the current wheel-encoder count (0.32 mm),
+ * so the capture is a picture of the barcode by distance, whatever the
+ * speed. The capture ends BARCODE_END_COUNTS after the last dark reading
+ * (or after BARCODE_QUIET_MS without one); it is then decoded
+ * and, if it looked like a barcode, posted to the controller as an
+ * EVT_BARCODE (single writer: this task). If the wheels did not turn
+ * (a hand test where the car slides over the sheet), the readings are
+ * binned by time instead, which only works for a steady push.
  */
+
 #ifndef BARCODE_H
 #define BARCODE_H
 
 #include <stdbool.h>
+#include <stdint.h>
+#include "barcode_scan.h"
 #include "packed.h"
 
-void barcode_init(void);
-void barcode_start_task(void);
-bool barcode_busy(void);                 /* a capture is in progress */
-nav_cmd_t barcode_command_for(const barcode_result_t *r);
+void             barcode_init(void);
+void             barcode_start_task(void);
+bool             barcode_busy(void);
+bool             barcode_last_by_time(void);
+packed_nav_cmd_t barcode_command_for(packed_barcode_result_t const * p_result);
+uint16_t         barcode_get_last(uint16_t * p_bins, uint16_t max_count,
+                                  barcode_scan_result_t * p_scan,
+                                  packed_barcode_result_t * p_result);
 
-#endif
+#endif /* BARCODE_H */
+
+/*** end of file ***/

@@ -1,5 +1,6 @@
-/*
- * main.c - robocar firmware (C + FreeRTOS, single core).
+/** @file main.c
+ *
+ * @brief Robocar firmware entry point (C + FreeRTOS, single core).
  *
  * Tasks (priority high -> low):
  *   motion     5  PID wheel speed control every 20 ms        (Buddy 2)
@@ -13,7 +14,12 @@
  * ISRs: encoders, barcode edges, ultrasonic echo (gpio_irq.c).
  * Nothing moves until GP20 is pressed (or an MQTT START command).
  */
+
+#include <inttypes.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
+#include "main.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "pico/stdlib.h"
@@ -27,8 +33,20 @@
 #include "telemetry.h"
 #include "ui.h"
 
-int main(void) {
-    stdio_init_all();
+#define HALT_REPEAT_MS 1000u
+
+static void main_halt(char const * p_what, char const * p_detail,
+                      int32_t line);
+
+/*!
+ * @brief Initialise the hardware, create every task, start FreeRTOS.
+ *
+ * @return Never returns. (The int return type is fixed by the C standard.)
+ */
+int
+main (void)
+{
+    (void) stdio_init_all();
     motion_init();
     ui_init();
     line_init();
@@ -47,27 +65,65 @@ int main(void) {
     console_start_task();
     printf("robocar C/FreeRTOS firmware starting\n");
     vTaskStartScheduler();
-    for (;;) {}                                  /* not reached */
-}
 
-/* ---------------------------------------------------------------- safety hooks */
-static void halt(const char *what, const char *detail, int line) {
-    motion_emergency_stop();
-    for (;;) {
-        printf("FATAL: %s %s %d\n", what, detail ? detail : "", line);
-        busy_wait_ms(1000);
+    for (;;)
+    {
+        /* Not reached: the scheduler never returns. */
     }
 }
 
-void robocar_assert_failed(const char *file, int line) {
-    halt("assert", file, line);
+/*!
+ * @brief configASSERT failure: stop the motors and report forever.
+ *
+ * @param[in] p_file  The source file of the failed assertion.
+ * @param[in] line    Its line number.
+ */
+void
+main_assert_failed (char const * p_file, int32_t line)
+{
+    main_halt("assert", p_file, line);
 }
 
-void vApplicationStackOverflowHook(TaskHandle_t task, char *name) {
-    (void)task;
-    halt("stack overflow in task", name, 0);
+/*!
+ * @brief FreeRTOS hook (name fixed by FreeRTOS): a task overflowed its stack.
+ *
+ * @param[in] h_task  The task.
+ * @param[in] p_name  Its name.
+ */
+void
+vApplicationStackOverflowHook (TaskHandle_t h_task, char * p_name)
+{
+    (void) h_task;
+    main_halt("stack overflow in task", p_name, 0);
 }
 
-void vApplicationMallocFailedHook(void) {
-    halt("malloc failed", NULL, 0);
+/*!
+ * @brief FreeRTOS hook (name fixed by FreeRTOS): out of heap memory.
+ */
+void
+vApplicationMallocFailedHook (void)
+{
+    main_halt("malloc failed", NULL, 0);
 }
+
+/*!
+ * @brief Stop the motors and print a fatal message once a second, forever.
+ *
+ * @param[in] p_what    What went wrong.
+ * @param[in] p_detail  Extra detail (may be NULL).
+ * @param[in] line      A line number, or 0.
+ */
+static void
+main_halt (char const * p_what, char const * p_detail, int32_t line)
+{
+    motion_emergency_stop();
+
+    for (;;)
+    {
+        printf("FATAL: %s %s %" PRId32 "\n", p_what,
+               (NULL != p_detail) ? p_detail : "", line);
+        busy_wait_ms(HALT_REPEAT_MS);
+    }
+}
+
+/*** end of file ***/

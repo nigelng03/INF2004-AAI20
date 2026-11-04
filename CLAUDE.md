@@ -27,10 +27,27 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
 4. Flash (car on USB): `sh tools/build.sh flash`. If the Pico runs something without
    USB reset support, hold BOOTSEL while plugging in and copy the .uf2 to the RPI-RP2 drive.
 5. PC unit tests (no hardware; needs any gcc, e.g. MSYS2 on Windows):
-   `sh tests/host/run_host_tests.sh`, which must print `0 failed` (78 checks).
+   `sh tests/host/run_host_tests.sh`, which must print `0 failed` (93 checks) and
+   `0 finding(s)` from the BARR-C scan (`tools/barr_check.py`, needs Python 3).
 6. Python tools (optional): `python -m pip install --user pyserial paho-mqtt amqtt`
    - `python tools/console.py s`: status snapshot from the running car over USB
-     (`r` = raw IR values, `w` = test the flash save). Read-only: never moves the car.
+     (`r` = raw IR values, `w` = test the flash save, `b` = last barcode capture:
+     thick bars found and the decoded letter). Read-only, except `t` (below).
+   - **Barcode test drive**: press **GP20 and GP21 together** and let go (no laptop
+     needed), or `python tools/console.py t watch`. With the car IDLE it
+     beeps 3 times, drives 35 cm straight ahead at 100 mm/s (no line needed) and
+     stops; any button stops it early. Put the L sensor 2-3 cm before a barcode sheet:
+     the wheels turn, so it reads by wheel distance like on the track. (Hand pushes
+     slide on the gearboxes, so they only read when very even.)
+   - `python tools/console.py watch`: stream everything the car prints until Ctrl+C.
+   - `python tools/console.py dump`: save the last barcode capture (one reading per
+     wheel count) to `dump_<time>.txt`; `capture` records all IR sensors + wheel
+     counts for 8 s. Use `py -u` on Windows Git Bash so messages appear at once.
+   - Barcode hand test: car IDLE, barcode sheet flat on a white surface, bars across the
+     car; push the car (wheels on the table) steadily over the whole barcode. The
+     reading is by wheel distance, so speed does not matter, but the wheels must turn.
+     One high beep = decoded, two low beeps = looked like a barcode but did not decode.
+     Then `console.py b` shows what was seen.
    - `python tools/decode_frames.py live <broker-ip>`: decode the car's MQTT frames.
 7. WiFi/MQTT (optional): copy `subsystems/buddy1_wifi_telemetry/wifi_secrets_example.h`
    to `wifi_secrets.h` in the same folder (it is **git-ignored: never commit it**), and
@@ -43,11 +60,11 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
 | Folder | Contents |
 |---|---|
 | `config/config.h` | **Every pin and tunable.** Values marked MEASURED belong to the team's car |
-| `rtos/` | `main.c` (task creation, safety hooks), `packed.h` (all bit-packed records), `faults.c` (shared fault bitmask), `console.c`, `FreeRTOSConfig.h`, `lwipopts.h` |
+| `rtos/` | `main.c` (task creation, safety hooks), `packed.h` (all bit-packed records + `float32_t`), `faults.c` (shared fault bitmask), `console.c`, `FreeRTOSConfig.h`, `lwipopts.h` |
 | `vehicle_controller/` | `controller.c`: state machine, buttons, calibrations, junction/barcode/obstacle handling |
 | `subsystems/buddy1_wifi_telemetry/` | WiFi + MQTT task, binary frame packing (`frame.c`) |
 | `subsystems/buddy2_motion_control/` | motors, encoder ISR, PID task, blocking moves; calibration maths |
-| `subsystems/buddy3_line_barcode/` | line task + pure line logic; barcode ISR/task + Code 39 decoder |
+| `subsystems/buddy3_line_barcode/` | line task + pure line logic; barcode task (analog, by distance) + `barcode_scan.c` decoder |
 | `subsystems/buddy4_imu_terrain/` | IMU task (LSM303DLHC/LSM303D/MPU6050), hump detector |
 | `subsystems/buddy5_obstacle_avoidance/` | ultrasonic (echo ISR), calm servo, scan profile, bypass |
 | `drivers/board/` | GPIO IRQ dispatcher, NeoPixel (PIO) + buzzer + buttons (`ui.c`), flash storage, `platform.h` (critical sections) |
@@ -59,12 +76,17 @@ Subsystem files currently contain their own low-level driver code (e.g. the PWM 
 code is in `motion.c`). Splitting more into `drivers/` is fine, but keep it building.
 
 ## Rules for changing the code
+- **BARR-C:2018 coding standard is a course requirement.** Read
+  `docs/coding_standard.md` (rules, naming prefixes, deviations) and start new
+  files from `docs/templates/`. Signed values go into unsigned bit-fields with
+  `packed_to_field()` / `packed_sign_extend()`. `tools/barr_check.py` must
+  report `0 finding(s)`; it runs at the end of the host test script.
 - **Minimum-bit data representation is a course requirement.** New shared data goes in
   `rtos/packed.h` as a bit-field record sized to its range, with a `_Static_assert`.
   Faults are bits in the shared mask (`faults_set/clear`). MQTT payloads stay binary
   (`frame.c`, explicit shifts; update `tools/decode_frames.py` and the host test too).
 - **Sharing**: one writer per packed record (`packed_publish` / `packed_read`). A
-  read-modify-write on shared data goes inside `critical_enter/exit`. ISR -> task only
+  read-modify-write on shared data goes inside `platform_critical_enter/exit`. ISR -> task only
   through FreeRTOS FromISR primitives. Don't call FreeRTOS from an ISR before the
   scheduler starts.
 - All GPIO interrupts go through `gpio_irq_attach()` (the SDK allows one callback).
@@ -96,8 +118,11 @@ check, flash-stored calibration, WiFi + MQTT both directions (14-byte telemetry 
 ## Open decisions / next work
 1. **RTOS choice**: the team README says **µT-Kernel**; this branch uses **FreeRTOS**
    (Lab 5). Confirm which the course/team requires before building more.
-2. **Barcodes**: move the barcode IR sensor to the RIGHT side, lower it to 3-8 mm,
-   tune its trimmer, then test on the `Z`/`Y` sheets. Find out what the letters mean.
+2. **Barcodes**: the analog decoder (2026-11-04) is tested on the PC (all of A-Z, both
+   directions, simulated blur, and a real recording of the `Y` sheet) but not yet on the
+   car. Cables: the barcode sensor must be on **Grove 5** and the right line sensor on
+   **Grove 7** (see `docs/pin_layout.md`). Check which side of the line the track's
+   barcodes are on (the sensor is on the car's left). Confirm the A-D table.
 3. **Motion self-calibration spin step** has not passed yet (TRACK_WIDTH is the 120 mm
    default), so obstacle **bypass is disabled** until it does (the car just pauses).
 4. Check that false hump detections are gone after the latest fix.

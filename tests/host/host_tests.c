@@ -1,11 +1,16 @@
-/*
- * host_tests.c - PC unit tests for the pure modules (no Pico hardware).
- * Build & run:  sh tests/host/run_host_tests.sh   (needs any gcc)
+/** @file host_tests.c
+ *
+ * @brief PC unit tests for the pure modules (no Pico hardware).
+ *
+ * Build and run:  sh tests/host/run_host_tests.sh   (needs any gcc)
  */
+
+#include <inttypes.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "barcode_scan.h"
 #include "code39.h"
 #include "faults.h"
 #include "frame.h"
@@ -15,244 +20,1097 @@
 #include "obstacle_profile.h"
 #include "packed.h"
 
-static int failures = 0, checks = 0;
-#define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
-    printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } } while (0)
+#define TEXT_MAX        8u
+#define SCAN_BIN_MM     0.3177f   /* One encoder count.               */
+#define SCAN_NARROW_MM  2.9f      /* Track barcodes (photo, 2026-11). */
+#define SCAN_LEAD_MM    30.0f
+#define SCAN_LINE_MM    18.0f     /* A black track line.              */
+#define SCAN_WHITE      1150.0f   /* Recorded white and black levels. */
+#define SCAN_BLACK      3300.0f
+#define SCAN_NOISE      50u       /* Noise +-25 ADC counts.           */
+#define SCAN_GAMMA      0.7f
+#define SCAN_ELEMENTS   29u
+#define SCAN_FWHM       2.3548f   /* Gaussian FWHM / sigma.           */
+#define SQRT2_F         1.4142136f
+#define LCG_MUL         1664525u
+#define LCG_ADD         1013904223u
+#define LCG_SHIFT       16u
+#define WIDTH_MAX       64u
+#define SYMBOLS_MAX     4u
+#define RATIO_X10       15u
+#define JITTER_TRIALS   200u
+#define US_PER_UNIT     3000.0f
+#define DEG2RAD         0.017453292f
+#define RAD2DEG         57.29578f
+#define PI_F            3.14159265f
+#define SCAN_POINTS     32u
+#define SCAN_STEP_DEG   5
+#define SCAN_LIMIT_DEG  45
+#define WALL_CM         45u
 
-/* ------------------------------------------------------------------ code39 */
-static int decode_text(const uint16_t *w, uint16_t n, char *text) {
-    uint8_t idx[4];
-    int k = code39_decode(w, n, 15, idx, 4);
-    for (int i = 0; i < k; i++) text[i] = code39_char(idx[i]);
-    text[k < 0 ? 0 : k] = 0;
-    return k;
+/* Test bookkeeping. */
+typedef struct
+{
+    uint32_t checks;
+    uint32_t failures;
+} host_tally_t;
+
+/* One test group. */
+typedef struct
+{
+    char const * p_name;
+    void (*p_run)(void);
+} host_test_t;
+
+static host_tally_t g_tally;
+
+static void    host_check(bool b_ok, char const * p_what, uint32_t line);
+static int32_t host_decode_text(uint16_t const * p_widths, uint16_t count,
+                                char * p_text);
+static void    host_test_code39(void);
+static void    host_test_track_sheets(void);
+static void    host_test_barcode_scan(void);
+static uint16_t host_scan_synth(char letter, bool b_reversed,
+                                float32_t ratio, float32_t blur_mm,
+                                float32_t narrow_mm, uint16_t * p_bins);
+static int32_t host_drive_over(float32_t height, float32_t length,
+                               packed_hump_result_t * p_last);
+static int32_t host_speed_up_blip(float32_t fake_deg, float32_t length);
+static void    host_test_hump(void);
+static uint8_t host_box_scan(obstacle_profile_point_t * p_points,
+                             float32_t distance, float32_t half_width,
+                             bool b_wall_left);
+static void    host_test_obstacle(void);
+static void    host_test_motion_calc(void);
+static void    host_test_line(void);
+static void    host_test_frames(void);
+static void    host_test_packing(void);
+
+#define CHECK(COND) host_check((COND), #COND, __LINE__)
+
+/*!
+ * @brief Run every test group and print a summary.
+ *
+ * @return 0 if every check passed, 1 otherwise. (The int return type is
+ *         fixed by the C standard.)
+ */
+int
+main (void)
+{
+    static host_test_t const tests[] =
+    {
+        {"code39", host_test_code39},
+        {"track sheets", host_test_track_sheets},
+        {"barcode scan", host_test_barcode_scan},
+        {"hump", host_test_hump},
+        {"obstacle profile", host_test_obstacle},
+        {"motion calc", host_test_motion_calc},
+        {"line logic", host_test_line},
+        {"frames", host_test_frames},
+        {"packing", host_test_packing}
+    };
+
+    for (uint32_t index = 0u; index < (sizeof(tests) / sizeof(tests[0]));
+         index++)
+    {
+        uint32_t before = g_tally.failures;
+
+        tests[index].p_run();
+        printf("%-18s %s\n", tests[index].p_name,
+               (before == g_tally.failures) ? "PASS" : "FAIL");
+    }
+
+    printf("%" PRIu32 " checks, %" PRIu32 " failed\n", g_tally.checks,
+           g_tally.failures);
+
+    return ((0u == g_tally.failures) ? 0 : 1);
 }
 
-static void test_code39(void) {
-    uint16_t w[64], r[64];
-    char text[8];
-    const char *samples[] = {"L", "R", "Z", "Y", "A1", "XYZ"};
-    for (unsigned s = 0; s < sizeof samples / sizeof *samples; s++) {
-        uint16_t n = code39_encode(samples[s], w, 64);
-        CHECK(n > 0);
-        CHECK(decode_text(w, n, text) == (int)strlen(samples[s]));
-        CHECK(strcmp(text, samples[s]) == 0);
-        for (uint16_t i = 0; i < n; i++) r[i] = w[n - 1 - i];        /* read backwards */
-        CHECK(decode_text(r, n, text) >= 0 && strcmp(text, samples[s]) == 0);
+/*!
+ * @brief Record one check.
+ *
+ * @param[in] b_ok    The check's result.
+ * @param[in] p_what  The checked expression, as text.
+ * @param[in] line    Its line in this file.
+ */
+static void
+host_check (bool b_ok, char const * p_what, uint32_t line)
+{
+    g_tally.checks++;
+
+    if (!b_ok)
+    {
+        g_tally.failures++;
+        printf("  FAIL %s:%" PRIu32 "  %s\n", __FILE__, line, p_what);
     }
-    /* speed jitter +-15 %, widths in microseconds */
-    srand(1);
-    int ok = 1;
-    for (int trial = 0; trial < 200; trial++) {
-        uint16_t n = code39_encode("Z", w, 64);
-        for (uint16_t i = 0; i < n; i++) {
-            float j = 1.0f + ((float)(rand() % 3001) / 10000.0f - 0.15f);
-            w[i] = (uint16_t)(w[i] * 3000 * j);
+}
+
+/*!
+ * @brief Decode widths into text.
+ *
+ * @param[in]  p_widths  The widths.
+ * @param[in]  count     Number of widths.
+ * @param[out] p_text    The decoded characters (NUL-terminated).
+ *
+ * @return The number of characters, or -1.
+ */
+static int32_t
+host_decode_text (uint16_t const * p_widths, uint16_t count, char * p_text)
+{
+    uint8_t symbols[SYMBOLS_MAX];
+    int32_t found = code39_decode(p_widths, count, RATIO_X10, symbols,
+                                  SYMBOLS_MAX);
+
+    for (int32_t index = 0; index < found; index++)
+    {
+        p_text[index] = code39_char(symbols[index]);
+    }
+
+    p_text[(found < 0) ? 0 : found] = '\0';
+
+    return (found);
+}
+
+/*!
+ * @brief Code 39: round trips, reverse reading, jitter, glitches, garbage.
+ */
+static void
+host_test_code39 (void)
+{
+    static char const * const samples[] = {"L", "R", "Z", "Y", "A1", "XYZ"};
+    uint16_t widths[WIDTH_MAX];
+    uint16_t reversed[WIDTH_MAX];
+    uint16_t glitched[WIDTH_MAX];
+    uint16_t one[1] = {18000u};
+    uint8_t  out[SYMBOLS_MAX] = {0u};
+    char     text[TEXT_MAX];
+    bool     b_all_ok = true;
+    uint16_t count;
+    uint16_t glitched_count;
+
+    for (uint32_t sample = 0u; sample < (sizeof(samples) / sizeof(samples[0]));
+         sample++)
+    {
+        count = code39_encode(samples[sample], widths, WIDTH_MAX);
+        CHECK(count > 0u);
+        /* Cast: the sample strings are a few characters long. */
+        CHECK(host_decode_text(widths, count, text)
+              == (int32_t) strlen(samples[sample]));
+        CHECK(0 == strcmp(text, samples[sample]));
+
+        for (uint32_t index = 0u; index < count; index++)
+        {
+            reversed[index] = widths[count - 1u - index];   /* Backwards. */
         }
-        if (decode_text(w, n, text) != 1 || text[0] != 'Z') ok = 0;
+
+        CHECK((host_decode_text(reversed, count, text) >= 0)
+              && (0 == strcmp(text, samples[sample])));
     }
-    CHECK(ok);
-    /* a noise pulse splitting a bar is merged back */
-    uint16_t n = code39_encode("R", w, 64);
-    for (uint16_t i = 0; i < n; i++) w[i] = (uint16_t)(w[i] * 3000);
-    uint16_t g[64];
-    memcpy(g, w, 4 * sizeof(uint16_t));
-    g[4] = (uint16_t)(w[4] / 2 - 100); g[5] = 200; g[6] = (uint16_t)(w[4] / 2 - 100);
-    memcpy(&g[7], &w[5], (n - 5) * sizeof(uint16_t));
-    uint16_t gn = (uint16_t)(n + 2);
-    CHECK(decode_text(g, gn, text) < 0);
-    gn = code39_merge_glitches(g, gn, 800);
-    CHECK(gn == n && decode_text(g, gn, text) == 1 && text[0] == 'R');
-    /* garbage */
-    uint16_t one[1] = {18000};
-    CHECK(code39_decode(one, 1, 15, NULL, 0) < 0);
-    for (int i = 0; i < 29; i++) w[i] = 3000;
-    CHECK(code39_decode(w, 29, 15, (uint8_t[4]){0}, 4) < 0);
-    CHECK(code39_index('Z') == 35 && code39_char(35) == 'Z' && code39_index('*') == 39);
-}
 
-/* ------------------------------------------------------------------ hump */
-static int drive_over(float height, float length, hump_result_t *last) {
-    hump_detector_t h;
-    hump_init(&h, 4.0f, 2.0f, 60.0f);
-    int events = 0;
-    for (float x = 0; x <= 200 + length + 200; x += 2.0f) {
-        float u = x - 200, slope = 0;
-        if (u >= 0 && u <= length)
-            slope = height / 2 * sinf(2 * 3.14159265f * u / length) * 2 * 3.14159265f / length;
-        hump_result_t r = hump_update(&h, atanf(slope) * 57.29578f, x);
-        if (r.f.valid) { events++; *last = r; }
+    /* Speed jitter +-15 %, widths in microseconds. */
+    srand(1u);
+
+    for (uint32_t trial = 0u; trial < JITTER_TRIALS; trial++)
+    {
+        count = code39_encode("Z", widths, WIDTH_MAX);
+
+        for (uint32_t index = 0u; index < count; index++)
+        {
+            float32_t jitter = 1.0f + ((rand() % 3001) / 10000.0f) - 0.15f;
+
+            /* Cast: at most 3 x 3000 x 1.15 us, far below 65536. */
+            widths[index] = (uint16_t) (widths[index] * US_PER_UNIT * jitter);
+        }
+
+        if ((1 != host_decode_text(widths, count, text)) || ('Z' != text[0]))
+        {
+            b_all_ok = false;
+        }
     }
-    return events;
-}
 
-/* What the accelerometer "sees" while the car speeds up: a nose-up tilt only. */
-static int speed_up_blip(float fake_deg, float length) {
-    hump_detector_t h;
-    hump_init(&h, 4.0f, 2.0f, 60.0f);
-    int events = 0;
-    for (float x = 0; x <= 200 + length + 200; x += 2.0f) {
-        float u = x - 200;
-        float pitch = (u >= 0 && u <= length) ? fake_deg * sinf(3.14159265f * u / length) : 0.0f;
-        events += hump_update(&h, pitch, x).f.valid;
+    CHECK(b_all_ok);
+
+    /* A noise pulse splitting a bar is merged back. */
+    count = code39_encode("R", widths, WIDTH_MAX);
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        /* Cast: 3 x 3000 fits uint16_t. */
+        widths[index] = (uint16_t) (widths[index] * US_PER_UNIT);
     }
-    return events;
-}
 
-static void test_hump(void) {
-    hump_result_t r = {0};
-    CHECK(drive_over(30, 300, &r) == 1);
-    CHECK(r.f.peak_mm >= 20 && r.f.peak_mm <= 32);
-    CHECK(drive_over(0, 300, &r) == 0);
-    CHECK(drive_over(2, 300, &r) == 0);
-    CHECK(speed_up_blip(6.0f, 150.0f) == 0);       /* accelerating is not a hump */
-    CHECK(speed_up_blip(-6.0f, 150.0f) == 0);      /* nor is braking             */
-}
+    memcpy(glitched, widths, 4u * sizeof(uint16_t));
+    /* Casts: half a wide bar minus 100 us is positive and fits. */
+    glitched[4] = (uint16_t) ((widths[4] / 2u) - 100u);
+    glitched[5] = 200u;
+    glitched[6] = (uint16_t) ((widths[4] / 2u) - 100u);
+    memcpy(&glitched[7], &widths[5], (count - 5u) * sizeof(uint16_t));
+    /* Cast: two more elements than count. */
+    glitched_count = (uint16_t) (count + 2u);
+    CHECK(host_decode_text(glitched, glitched_count, text) < 0);
+    glitched_count = code39_merge_glitches(glitched, glitched_count, 800u);
+    CHECK((glitched_count == count)
+          && (1 == host_decode_text(glitched, glitched_count, text))
+          && ('R' == text[0]));
 
-/* ------------------------------------------------------------------ obstacle profile */
-static uint8_t box_scan(scan_point_t *p, float dist, float half_w, int wall_left) {
-    uint8_t n = 0;
-    for (int a = -45; a <= 45; a += 5) {
-        float rad = (float)a * 0.017453292f;
-        float d = dist / cosf(rad), lat = d * sinf(rad);
-        uint16_t cm = fabsf(lat) <= half_w ? (uint16_t)(d + 0.5f)
-                    : (wall_left && a > 0 ? 45 : DISTANCE_NONE_CM);
-        p[n].angle_deg = (int8_t)a;
-        p[n].distance_cm = cm;
-        n++;
+    /* Garbage. */
+    CHECK(code39_decode(one, 1u, RATIO_X10, NULL, 0u) < 0);
+
+    for (uint32_t index = 0u; index < 29u; index++)
+    {
+        widths[index] = 3000u;
     }
-    return n;
+
+    CHECK(code39_decode(widths, 29u, RATIO_X10, out, SYMBOLS_MAX) < 0);
+    CHECK((35u == code39_index('Z')) && ('Z' == code39_char(35u))
+          && (39u == code39_index('*')));
 }
 
-static void test_obstacle(void) {
-    scan_point_t p[32];
-    uint8_t n = box_scan(p, 30, 10, 0);
-    obstacle_profile_t o = obstacle_profile(p, n, 100, 15, 8, NULL, NULL);
-    CHECK(o.f.valid && o.f.distance_cm == 30);
-    CHECK(o.f.width_cm >= 15 && o.f.width_cm <= 20);
-    n = box_scan(p, 30, 10, 1);                                 /* wall on the left */
-    o = obstacle_profile(p, n, 100, 15, 8, NULL, NULL);
-    CHECK(o.f.valid && !o.f.side_left && o.f.width_cm <= 20);  /* wall not merged */
-    for (uint8_t i = 0; i < n; i++) p[i].distance_cm = DISTANCE_NONE_CM;
-    CHECK(!obstacle_profile(p, n, 100, 15, 8, NULL, NULL).f.valid);
-}
+/*!
+ * @brief The two real track sheets, measured from photos (2026-11-03):
+ * bar/space widths in pixels, top of the sheet first. Both must decode in
+ * either reading direction and at another scale.
+ */
+static void
+host_test_track_sheets (void)
+{
+    static uint16_t const sheet_y[] =
+    {
+        15u, 17u, 47u, 17u, 49u, 17u, 16u, 51u, 15u, 19u, 16u, 18u, 17u, 18u,
+        53u, 19u, 17u, 57u, 58u, 20u, 19u, 21u, 60u, 21u, 61u, 22u, 19u, 64u,
+        21u
+    };
+    static uint16_t const sheet_a[] =
+    {
+        21u, 26u, 69u, 25u, 72u, 27u, 23u, 77u, 25u, 26u, 76u, 27u, 25u, 79u,
+        26u, 27u, 26u, 27u, 81u, 29u, 27u, 29u, 84u, 30u, 84u, 30u, 27u, 89u,
+        29u
+    };
+    uint16_t const count = sizeof(sheet_y) / sizeof(sheet_y[0]);
+    uint16_t       widths[WIDTH_MAX];
+    char           text[TEXT_MAX];
 
-/* ------------------------------------------------------------------ motion calc */
-static void test_motion_calc(void) {
-    CHECK(fabsf(mm_per_count_from(60, 25, 700, 15) - 0.5f) < 1e-6f);
-    CHECK(mm_per_count_from(60, 50, 700, 15) == 0.0f);
-    float mpc = 0.4f, width = 130.0f;
-    float per_deg = 3.14159265f * width / 360.0f / mpc;
-    run_tracker_t t;
-    run_tracker_init(&t);
-    for (int i = 0; i < (int)(400 * per_deg); i++) {
-        float heading = fmodf((float)i / per_deg, 360.0f);
-        int black = fminf(fabsf(heading - 4.6f), fabsf(heading - 184.6f)) < 1.5f;
-        run_tracker_add(&t, (float)i, black, 3);
+    CHECK((1 == host_decode_text(sheet_y, count, text)) && ('Y' == text[0]));
+    CHECK((1 == host_decode_text(sheet_a, count, text)) && ('A' == text[0]));
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        /* Casts: about 40 x 89 us at most, far below 65536. The car reads
+         * the sheet the other way round when it drives in from the top.
+         */
+        widths[index] = (uint16_t) (sheet_a[count - 1u - index] * 40u);
     }
-    CHECK(t.found == 2);
-    CHECK(fabsf(track_width_from(t.mids[1] - t.mids[0], mpc) - width) < 1.0f);
-}
 
-/* ------------------------------------------------------------------ line logic */
-static void test_line(void) {
-    line_calib_t c;
-    line_calib_begin(&c);
-    uint16_t white[3] = {200, 200, 200}, black[3] = {3800, 3800, 3800};
-    line_calib_feed(&c, white);
-    line_calib_feed(&c, black);
-    CHECK(line_calib_finish(&c) && c.outer_ok);
-    line_logic_t l;
-    line_logic_init(&l, &c, 0);
-    float e;
-    uint16_t centred[3] = {200, 200, 200};
-    line_status_t s = line_logic_update(&l, centred, 10, 0, &e);
-    CHECK(!s.f.lost && e == 0.0f);                       /* line between the sensors */
-    uint16_t under_mid[3] = {200, 3800, 200};
-    s = line_logic_update(&l, under_mid, 20, 1, &e);
-    CHECK(e > 0.5f && s.f.error > 7);                    /* line to the left -> + */
-    uint16_t under_edge[3] = {3800, 200, 200};
-    s = line_logic_update(&l, under_edge, 30, 2, &e);
-    CHECK(e < -0.5f && s.f.error < -7 && !s.f.last_side); /* right -> - */
-    s = line_logic_update(&l, centred, 40, 3, &e);
-    CHECK(!s.f.lost);
-    s = line_logic_update(&l, centred, 800, 4, &e);      /* blind > 700 ms */
-    CHECK(s.f.lost);
-    /* crossing: both black -> crossing; junction after 12 mm, once */
-    line_logic_reset(&l, 1000);
-    uint16_t both[3] = {3800, 3800, 200};
-    int junctions = 0;
-    for (int i = 0; i < 10; i++) {
-        s = line_logic_update(&l, both, 1000 + i * 10u, 100.0f + i * 2, &e);
-        CHECK(s.f.crossing);
-        junctions += s.f.junction;
+    CHECK((1 == host_decode_text(widths, count, text)) && ('A' == text[0]));
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        /* Cast: as above. */
+        widths[index] = (uint16_t) (sheet_y[count - 1u - index] * 40u);
     }
-    CHECK(junctions == 1);
-    /* off track: all dark for 600 ms */
-    line_logic_reset(&l, 2000);
-    uint16_t dark[3] = {4000, 4000, 4000};
-    s = line_logic_update(&l, dark, 2000, 200, &e);
-    CHECK(!s.f.off_track);
-    s = line_logic_update(&l, dark, 2700, 201, &e);
-    CHECK(s.f.off_track);
+
+    CHECK((1 == host_decode_text(widths, count, text)) && ('Y' == text[0]));
 }
 
-/* ------------------------------------------------------------------ frames + packing */
-static void test_frames(void) {
-    telemetry_t t = {
-        .seq = 200, .state = STATE_FOLLOW, .stop_reason = STOP_OFF_TRACK,
+/* Two real passes of the barcode sensor over the track sheets (pushed by
+ * hand, 2026-11-04), every 4th sample of a 4 ms recording. The "A" pass was
+ * pushed at a very uneven speed, so in time it does not fit; the decoder
+ * must then report nothing rather than a wrong letter. On the car the bins
+ * are encoder counts, so speed does not matter.
+ */
+static uint16_t const g_real_y[] =
+{
+    1143u, 1171u, 1174u, 1148u, 1170u, 1148u, 1146u, 1163u, 1169u, 1146u, 1151u,
+    1157u, 1167u, 1169u, 1156u, 1141u, 1145u, 1162u, 1165u, 1143u, 1156u, 1154u,
+    1140u, 1143u, 1161u, 1152u, 1144u, 1140u, 1157u, 1163u, 1149u, 1184u, 1170u,
+    1153u, 1178u, 1152u, 1160u, 1162u, 1152u, 1154u, 1157u, 1178u, 1173u, 1132u,
+    1181u, 1147u, 1161u, 1189u, 1161u, 1175u, 1160u, 1153u, 1145u, 1157u, 1141u,
+    1169u, 1162u, 1162u, 1148u, 1185u, 1164u, 1195u, 1160u, 1197u, 1181u, 1187u,
+    1190u, 1210u, 1187u, 1237u, 1238u, 1241u, 1234u, 1279u, 1285u, 1287u, 1317u,
+    1342u, 1345u, 1382u, 1379u, 1415u, 1447u, 1468u, 1494u, 1548u, 1563u, 1618u,
+    1670u, 1702u, 1757u, 1774u, 1825u, 1872u, 1949u, 2034u, 2077u, 2126u, 2186u,
+    2261u, 2313u, 2362u, 2463u, 2528u, 2623u, 2701u, 2813u, 2879u, 2943u, 2970u,
+    2985u, 3017u, 3014u, 3020u, 3015u, 2994u, 2950u, 2910u, 2806u, 2697u, 2633u,
+    2554u, 2473u, 2430u, 2388u, 2393u, 2378u, 2347u, 2365u, 2390u, 2422u, 2480u,
+    2511u, 2568u, 2642u, 2716u, 2793u, 2854u, 2880u, 2922u, 2968u, 2976u, 2990u,
+    2972u, 2952u, 2917u, 2863u, 2782u, 2712u, 2598u, 2517u, 2389u, 2302u, 2186u,
+    2113u, 2038u, 1950u, 1868u, 1793u, 1678u, 1571u, 1520u, 1469u, 1410u, 1370u,
+    1312u, 1259u, 1229u, 1210u, 1201u, 1194u, 1157u, 1180u, 1168u, 1173u, 1181u,
+    1190u, 1215u, 1222u, 1254u, 1279u, 1335u, 1339u, 1370u, 1417u, 1457u, 1457u,
+    1492u, 1480u, 1485u, 1476u, 1504u, 1494u, 1512u, 1497u, 1514u, 1502u, 1521u,
+    1519u, 1535u, 1555u, 1562u, 1560u, 1542u, 1525u, 1529u, 1502u, 1488u, 1487u,
+    1462u, 1462u, 1471u, 1501u, 1516u, 1487u, 1516u, 1514u, 1484u, 1474u, 1500u,
+    1501u, 1530u, 1544u, 1585u, 1689u, 1783u, 1918u, 2020u, 2200u, 2361u, 2504u,
+    2623u, 2740u, 2792u, 2852u, 2868u, 2884u, 2844u, 2805u, 2711u, 2610u, 2447u,
+    2303u, 2068u, 1855u, 1635u, 1531u, 1444u, 1410u, 1384u, 1374u, 1371u, 1346u,
+    1346u, 1345u, 1325u, 1322u, 1278u, 1262u, 1204u, 1188u, 1142u, 1115u, 1054u,
+    1019u, 1003u, 975u, 934u, 926u, 895u, 881u, 893u, 890u, 885u, 866u,
+    872u, 867u, 894u, 908u, 905u, 961u, 979u, 1041u, 1096u, 1184u, 1261u,
+    1329u, 1421u, 1605u, 1934u, 2231u, 2445u, 2599u, 2741u, 2800u, 2820u, 2821u,
+    2780u, 2703u, 2634u, 2545u, 2413u, 2231u, 1992u, 1737u, 1529u, 1416u, 1338u,
+    1263u, 1214u, 1198u, 1172u, 1150u, 1179u, 1192u, 1194u, 1207u, 1225u, 1236u,
+    1264u, 1248u, 1213u, 1169u, 1151u, 1114u, 1122u, 1124u, 1195u, 1253u, 1313u,
+    1410u, 1601u, 1935u, 2209u, 2429u, 2583u, 2693u, 2733u, 2771u, 2777u, 2785u,
+    2737u, 2644u, 2576u, 2483u, 2393u, 2279u, 2134u, 1948u, 1811u, 1718u, 1624u,
+    1536u, 1412u, 1394u, 1308u, 1248u, 1216u, 1162u, 1093u, 1047u, 1071u, 1130u,
+    1182u, 1329u, 1377u, 1656u, 2038u, 2374u, 2547u, 2704u, 2806u, 2796u, 2809u,
+    2749u, 2610u, 2451u, 2261u, 1983u, 1646u, 1402u, 1272u, 1170u, 1045u, 1011u,
+    982u, 1005u, 1078u, 1131u, 1195u, 1220u, 1185u, 1114u, 1033u, 954u, 860u,
+    783u, 700u, 656u, 596u, 563u, 553u, 522u, 519u, 512u, 496u, 502u,
+    511u, 535u, 538u, 581u, 627u, 667u, 748u, 840u, 889u, 986u, 1052u,
+    1099u, 1157u, 1178u, 1213u, 1199u, 1187u, 1118u, 1064u, 1008u, 941u, 846u,
+    770u, 720u, 654u, 603u, 572u, 558u, 579u, 550u, 557u, 550u, 579u,
+    588u, 621u, 612u, 646u, 678u, 690u, 734u, 781u, 813u, 876u, 938u,
+    997u, 1089u, 1207u, 1332u, 1475u, 1810u
+};
+
+static uint16_t const g_real_a[] =
+{
+    1142u, 1152u, 1151u, 1163u, 1131u, 1159u, 1129u, 1156u, 1155u, 1155u, 1127u,
+    1123u, 1126u, 1159u, 1125u, 1159u, 1158u, 1153u, 1135u, 1125u, 1141u, 1127u,
+    1155u, 1128u, 1133u, 1154u, 1141u, 1136u, 1125u, 1151u, 1124u, 1136u, 1160u,
+    1128u, 1159u, 1151u, 1139u, 1125u, 1126u, 1130u, 1156u, 1142u, 1139u, 1140u,
+    1157u, 1131u, 1157u, 1147u, 1160u, 1162u, 1140u, 1148u, 1150u, 1165u, 1165u,
+    1169u, 1170u, 1169u, 1170u, 1170u, 1155u, 1174u, 1150u, 1165u, 1176u, 1150u,
+    1180u, 1169u, 1159u, 1159u, 1181u, 1177u, 1187u, 1211u, 1215u, 1217u, 1208u,
+    1206u, 1240u, 1220u, 1226u, 1235u, 1242u, 1255u, 1264u, 1300u, 1287u, 1322u,
+    1338u, 1360u, 1374u, 1371u, 1413u, 1434u, 1484u, 1537u, 1579u, 1633u, 1717u,
+    1773u, 1823u, 1880u, 1922u, 1976u, 2000u, 2026u, 2002u, 1997u, 1957u, 1952u,
+    1913u, 1906u, 1910u, 1886u, 1878u, 1904u, 1931u, 1961u, 2013u, 2056u, 2076u,
+    2127u, 2180u, 2240u, 2283u, 2367u, 2418u, 2475u, 2599u, 2695u, 2775u, 2880u,
+    2965u, 3045u, 3127u, 3189u, 3238u, 3260u, 3289u, 3338u, 3346u, 3380u, 3384u,
+    3409u, 3388u, 3405u, 3388u, 3410u, 3377u, 3375u, 3363u, 3363u, 3361u, 3325u,
+    3283u, 3241u, 3190u, 3137u, 3061u, 2980u, 2872u, 2782u, 2632u, 2506u, 2371u,
+    2244u, 2131u, 2062u, 1966u, 1939u, 1922u, 1940u, 1961u, 2013u, 2090u, 2134u,
+    2216u, 2278u, 2366u, 2454u, 2557u, 2693u, 2824u, 2964u, 3029u, 3138u, 3214u,
+    3285u, 3348u, 3381u, 3407u, 3399u, 3375u, 3333u, 3313u, 3270u, 3180u, 3078u,
+    2955u, 2852u, 2679u, 2499u, 2305u, 2083u, 1977u, 1834u, 1704u, 1589u, 1547u,
+    1557u, 1584u, 1623u, 1709u, 1780u, 1797u, 1710u, 1579u, 1462u, 1373u, 1342u,
+    1280u, 1195u, 1171u, 1115u, 1093u, 1050u, 1022u, 1015u, 1004u, 1009u, 971u,
+    992u, 976u, 968u, 981u, 1007u, 1010u, 1023u, 1064u, 1108u, 1183u, 1259u,
+    1302u, 1363u, 1456u, 1505u, 1552u, 1522u, 1421u, 1369u, 1326u, 1271u, 1260u,
+    1241u, 1257u, 1312u, 1378u, 1483u, 1773u, 2088u, 2422u, 2661u, 2844u, 3015u,
+    3090u, 3154u, 3160u, 3162u, 3138u, 3097u, 2980u, 2831u, 2643u, 2329u, 1934u,
+    1461u, 1291u, 1158u, 1055u, 1016u, 1024u, 1081u, 1156u, 1228u, 1349u, 1412u,
+    1518u, 1511u, 1401u, 1278u, 1175u, 1069u, 1004u, 900u, 805u, 784u, 729u,
+    719u, 690u, 715u, 722u, 726u, 720u, 767u, 788u, 783u, 802u, 864u,
+    938u, 1029u, 1093u, 1217u, 1303u, 1442u, 1509u, 1469u, 1420u, 1299u, 1227u,
+    1192u, 1210u, 1250u, 1321u, 1452u, 1535u, 1577u, 1530u, 1399u, 1337u, 1275u,
+    1260u, 1255u, 1255u, 1350u, 1432u, 1579u, 1940u, 2353u, 2689u, 2901u, 3071u,
+    3177u, 3252u, 3290u, 3289u, 3260u, 3192u, 3081u, 2915u, 2768u, 2481u, 2131u,
+    1710u, 1423u, 1353u, 1290u, 1265u, 1297u, 1315u, 1399u, 1467u, 1515u, 1603u,
+    1610u, 1581u, 1499u, 1406u, 1356u, 1288u, 1283u, 1264u, 1319u, 1388u, 1510u,
+    1675u, 1990u, 2337u, 2562u, 2799u, 2971u, 3078u, 3138u, 3205u, 3267u, 3291u,
+    3305u, 3285u, 3275u, 3239u, 3232u, 3167u, 3072u, 3005u, 2837u, 2710u, 2556u,
+    2319u, 2016u, 1635u, 1479u, 1403u, 1325u, 1262u, 1221u, 1254u, 1311u, 1403u,
+    1505u, 1800u, 2079u, 2375u, 2632u, 2854u, 3023u, 3121u, 3174u, 3206u, 3228u,
+    3193u, 3160u, 3095u, 3021u, 2942u, 2809u, 2728u, 2584u, 2456u, 2262u, 2033u,
+    1855u, 1661u, 1490u, 1414u, 1337u, 1294u, 1243u, 1222u, 1270u, 1334u, 1413u,
+    1480u, 1532u, 1539u, 1437u, 1352u, 1298u, 1221u, 1134u, 1058u, 1095u, 1037u,
+    1014u, 985u, 959u, 946u, 903u, 919u, 895u, 913u, 906u, 918u, 930u,
+    929u, 965u, 989u, 1071u, 1150u, 1231u, 1308u, 1393u, 1498u, 1549u, 1489u,
+    1366u, 1274u, 1226u, 1168u, 1096u, 1019u, 965u, 944u, 891u, 904u, 887u,
+    915u, 915u, 951u, 996u, 1032u, 1100u, 1139u, 1181u, 1257u, 1362u, 1451u,
+    1558u, 1780u
+};
+
+/* The car's own capture of the "Y" sheet in a barcode test drive
+ * (2026-11-04): one reading per wheel-encoder count. The car read 'Y'.
+ */
+static uint16_t const g_drive_y[] =
+{
+    763u, 759u, 763u, 761u, 761u, 788u, 773u, 775u, 772u, 738u, 756u,
+    759u, 781u, 756u, 756u, 759u, 742u, 754u, 776u, 729u, 757u, 733u,
+    772u, 774u, 766u, 775u, 760u, 746u, 742u, 758u, 778u, 766u, 748u,
+    751u, 769u, 770u, 743u, 764u, 766u, 745u, 758u, 743u, 744u, 744u,
+    741u, 771u, 758u, 739u, 743u, 736u, 759u, 769u, 762u, 729u, 757u,
+    756u, 745u, 760u, 771u, 759u, 733u, 742u, 751u, 738u, 760u, 779u,
+    759u, 766u, 781u, 733u, 776u, 763u, 737u, 768u, 750u, 757u, 767u,
+    756u, 775u, 766u, 742u, 769u, 765u, 772u, 757u, 769u, 760u, 780u,
+    780u, 810u, 805u, 826u, 797u, 825u, 851u, 849u, 856u, 898u, 878u,
+    875u, 934u, 933u, 970u, 963u, 1032u, 1026u, 1089u, 1154u, 1146u, 1188u,
+    1215u, 1259u, 1248u, 1261u, 1294u, 1310u, 1306u, 1309u, 1288u, 1313u, 1284u,
+    1311u, 1317u, 1305u, 1361u, 1391u, 1465u, 1506u, 1559u, 1650u, 1811u, 1906u,
+    2061u, 2234u, 2361u, 2472u, 2609u, 2610u, 2717u, 2738u, 2745u, 2775u, 2802u,
+    2787u, 2743u, 2704u, 2643u, 2554u, 2398u, 2302u, 2134u, 1926u, 1749u, 1585u,
+    1473u, 1389u, 1348u, 1334u, 1338u, 1299u, 1350u, 1318u, 1345u, 1380u, 1426u,
+    1497u, 1594u, 1692u, 1853u, 2031u, 2192u, 2334u, 2448u, 2518u, 2599u, 2656u,
+    2681u, 2709u, 2710u, 2702u, 2729u, 2661u, 2645u, 2544u, 2471u, 2392u, 2232u,
+    2038u, 1751u, 1534u, 1444u, 1350u, 1353u, 1290u, 1263u, 1234u, 1202u, 1217u,
+    1181u, 1204u, 1195u, 1238u, 1236u, 1214u, 1238u, 1222u, 1232u, 1188u, 1129u,
+    1127u, 1098u, 1058u, 1012u, 953u, 929u, 915u, 851u, 828u, 809u, 803u,
+    734u, 768u, 725u, 707u, 736u, 727u, 714u, 730u, 740u, 756u, 784u,
+    806u, 850u, 861u, 884u, 947u, 987u, 1033u, 1065u, 1082u, 1131u, 1196u,
+    1181u, 1198u, 1250u, 1244u, 1229u, 1214u, 1219u, 1188u, 1155u, 1174u, 1148u,
+    1130u, 1179u, 1181u, 1188u, 1213u, 1227u, 1231u, 1262u, 1271u, 1252u, 1271u,
+    1228u, 1240u, 1201u, 1213u, 1175u, 1166u, 1175u, 1181u, 1142u, 1128u, 1161u,
+    1202u, 1199u, 1215u, 1225u, 1252u, 1275u, 1278u, 1263u, 1253u, 1252u, 1212u,
+    1224u, 1227u, 1187u, 1191u, 1193u, 1223u, 1235u, 1242u, 1305u, 1337u, 1377u,
+    1480u, 1530u, 1643u, 1793u, 2062u, 2157u, 2334u, 2416u, 2522u, 2604u, 2657u,
+    2669u, 2732u, 2721u, 2755u, 2699u, 2657u, 2601u, 2519u, 2429u, 2296u, 2096u,
+    1902u, 1735u, 1608u, 1475u, 1390u, 1357u, 1297u, 1266u, 1261u, 1267u, 1218u,
+    1252u, 1242u, 1259u, 1264u, 1251u, 1274u, 1229u, 1235u, 1217u, 1233u, 1194u,
+    1169u, 1162u, 1144u, 1074u, 1056u, 996u, 954u, 949u, 892u, 897u, 890u,
+    857u, 837u, 810u, 825u, 817u, 840u, 847u, 821u, 856u, 873u, 897u,
+    936u, 976u, 1023u, 1066u, 1102u, 1144u, 1184u, 1248u, 1291u, 1386u, 1491u,
+    1669u, 1858u, 2066u, 2253u, 2342u, 2477u, 2559u, 2618u, 2662u, 2718u, 2745u,
+    2730u, 2736u, 2691u, 2666u, 2625u, 2539u, 2459u, 2344u, 2166u, 1994u, 1846u,
+    1711u, 1575u, 1465u, 1435u, 1391u, 1354u, 1345u, 1302u, 1297u, 1328u, 1299u,
+    1318u, 1308u, 1317u, 1348u, 1340u, 1342u, 1318u, 1345u, 1302u, 1294u, 1298u,
+    1308u, 1311u, 1298u, 1323u, 1349u, 1356u, 1364u, 1418u, 1441u, 1509u, 1589u,
+    1729u, 1904u, 2032u, 2170u, 2293u, 2425u, 2583u, 2646u, 2703u, 2752u, 2760u,
+    2766u, 2794u, 2763u, 2734u, 2659u, 2601u, 2557u, 2452u, 2332u, 2179u, 2045u,
+    1889u, 1731u, 1612u, 1494u, 1449u, 1429u, 1402u, 1416u, 1391u, 1426u, 1394u,
+    1426u, 1491u, 1535u, 1582u, 1675u, 1788u, 1924u, 2069u, 2225u, 2373u, 2473u,
+    2590u, 2637u, 2668u, 2747u, 2762u, 2809u, 2809u, 2813u, 2773u, 2716u, 2658u,
+    2570u, 2458u, 2340u, 2236u, 2056u, 1855u, 1685u, 1562u, 1501u, 1447u, 1406u,
+    1405u, 1358u, 1357u, 1371u, 1355u, 1341u, 1335u, 1348u, 1312u, 1322u, 1326u,
+    1302u, 1266u, 1263u, 1249u, 1233u, 1182u, 1153u, 1130u, 1074u, 1041u, 1014u,
+    976u, 975u, 931u, 926u, 928u, 922u, 903u, 885u, 880u, 887u, 879u,
+    902u, 902u, 941u, 949u, 962u, 978u, 1004u, 1064u, 1073u, 1145u, 1163u,
+    1158u, 1213u, 1194u, 1224u, 1229u, 1214u, 1174u, 1166u, 1112u, 1088u, 1070u,
+    1052u, 1029u, 997u, 961u, 932u, 872u, 887u, 838u, 846u, 793u, 799u,
+    773u, 766u, 763u, 774u, 743u, 749u, 749u, 766u, 730u, 755u, 751u,
+    756u, 785u, 793u, 821u, 803u, 829u, 847u, 832u, 843u, 877u, 891u,
+    877u, 883u, 907u, 906u, 909u, 913u, 917u, 910u, 937u, 914u, 934u,
+    961u, 966u, 942u, 982u, 961u, 983u, 987u, 980u, 981u, 964u, 998u,
+    996u, 969u, 991u, 1001u, 977u, 975u, 977u, 1013u, 1014u, 1017u, 1012u,
+    989u, 986u, 1005u, 1002u, 1002u, 1005u, 1003u, 993u, 986u, 1028u, 1012u,
+    1032u, 1009u, 1026u, 1008u, 995u, 1018u, 992u, 986u, 992u, 1028u, 985u,
+    1019u, 1005u, 992u, 1017u, 995u, 1012u, 998u, 995u, 981u, 1000u, 993u,
+    985u, 984u, 967u, 989u, 992u, 1008u, 981u, 989u, 984u, 1002u, 972u,
+    991u, 974u, 957u, 966u, 940u, 947u, 986u, 955u, 947u, 936u, 923u,
+    915u, 933u, 949u, 924u, 932u, 928u, 899u, 918u, 901u, 905u, 882u,
+    870u, 862u, 863u
+};
+
+/* The same for the "A" sheet (larger print, narrow 4.4 mm). */
+static uint16_t const g_drive_a[] =
+{
+    740u, 730u, 737u, 740u, 754u, 727u, 754u, 747u, 805u, 884u, 923u,
+    903u, 877u, 804u, 791u, 703u, 697u, 620u, 643u, 699u, 701u, 700u,
+    699u, 674u, 677u, 642u, 636u, 629u, 641u, 655u, 644u, 652u, 643u,
+    602u, 612u, 609u, 618u, 604u, 636u, 623u, 580u, 598u, 569u, 602u,
+    574u, 587u, 605u, 594u, 562u, 571u, 548u, 569u, 565u, 557u, 575u,
+    576u, 588u, 564u, 567u, 573u, 578u, 604u, 599u, 600u, 617u, 627u,
+    617u, 620u, 621u, 627u, 602u, 630u, 631u, 624u, 626u, 650u, 641u,
+    640u, 670u, 644u, 650u, 659u, 685u, 683u, 685u, 713u, 712u, 689u,
+    691u, 702u, 701u, 714u, 727u, 733u, 743u, 715u, 750u, 755u, 737u,
+    731u, 751u, 767u, 744u, 788u, 792u, 812u, 808u, 822u, 822u, 837u,
+    845u, 887u, 906u, 925u, 931u, 969u, 1038u, 1043u, 1109u, 1160u, 1202u,
+    1237u, 1299u, 1304u, 1361u, 1399u, 1423u, 1491u, 1525u, 1502u, 1494u, 1456u,
+    1427u, 1411u, 1360u, 1378u, 1338u, 1326u, 1270u, 1269u, 1281u, 1274u, 1276u,
+    1284u, 1332u, 1350u, 1388u, 1440u, 1513u, 1641u, 1766u, 1911u, 2113u, 2252u,
+    2414u, 2566u, 2705u, 2784u, 2910u, 2968u, 3073u, 3125u, 3177u, 3226u, 3244u,
+    3269u, 3316u, 3299u, 3304u, 3289u, 3266u, 3270u, 3213u, 3179u, 3129u, 3091u,
+    3017u, 2958u, 2915u, 2836u, 2748u, 2610u, 2498u, 2316u, 2147u, 1990u, 1867u,
+    1695u, 1564u, 1504u, 1431u, 1414u, 1375u, 1344u, 1349u, 1309u, 1348u, 1364u,
+    1387u, 1413u, 1470u, 1515u, 1592u, 1673u, 1842u, 1994u, 2142u, 2278u, 2437u,
+    2552u, 2692u, 2797u, 2897u, 3003u, 3083u, 3146u, 3174u, 3175u, 3226u, 3253u,
+    3283u, 3316u, 3300u, 3302u, 3285u, 3252u, 3243u, 3220u, 3175u, 3124u, 3080u,
+    3014u, 2978u, 2896u, 2811u, 2683u, 2595u, 2477u, 2282u, 2091u, 1928u, 1821u,
+    1650u, 1570u, 1503u, 1434u, 1426u, 1385u, 1387u, 1368u, 1344u, 1373u, 1368u,
+    1400u, 1433u, 1427u, 1452u, 1515u, 1524u, 1520u, 1564u, 1603u, 1602u, 1603u,
+    1595u, 1561u, 1501u, 1444u, 1427u, 1377u, 1317u, 1306u, 1262u, 1273u, 1212u,
+    1174u, 1155u, 1155u, 1094u, 1099u, 1068u, 1059u, 1009u, 1001u, 1014u, 997u,
+    1005u, 1015u, 1003u, 974u, 1010u, 1011u, 990u, 1007u, 1028u, 1025u, 1020u,
+    1013u, 1059u, 1042u, 1078u, 1068u, 1113u, 1120u, 1165u, 1184u, 1214u, 1228u,
+    1265u, 1336u, 1374u, 1391u, 1420u, 1480u, 1498u, 1569u, 1622u, 1653u, 1672u,
+    1650u, 1621u, 1566u, 1504u, 1471u, 1466u, 1440u, 1439u, 1396u, 1408u, 1377u,
+    1361u, 1388u, 1439u, 1442u, 1473u, 1515u, 1574u, 1634u, 1731u, 1849u, 1982u,
+    2139u, 2251u, 2364u, 2493u, 2651u, 2704u, 2802u, 2862u, 2965u, 3004u, 3035u,
+    3121u, 3141u, 3168u, 3212u, 3214u, 3242u, 3242u, 3208u, 3222u, 3190u, 3164u,
+    3149u, 3130u, 3073u, 3036u, 2980u, 2891u, 2792u, 2649u, 2560u, 2373u, 2230u,
+    2086u, 1913u, 1737u, 1566u, 1497u, 1418u, 1383u, 1356u, 1345u, 1297u, 1270u,
+    1250u, 1257u, 1310u, 1288u, 1334u, 1354u, 1381u, 1385u, 1456u, 1499u, 1545u,
+    1565u, 1624u, 1625u, 1567u, 1561u, 1513u, 1490u, 1410u, 1390u, 1318u, 1277u,
+    1290u, 1213u, 1198u, 1142u, 1110u, 1078u, 1049u, 1051u, 1022u, 1011u, 985u,
+    988u, 976u, 972u, 967u, 973u, 981u, 976u, 978u, 985u, 975u, 987u,
+    995u, 1013u, 1022u, 1024u, 1007u, 1028u, 1053u, 1076u, 1112u, 1106u, 1153u,
+    1174u, 1185u, 1240u, 1277u, 1320u, 1359u, 1395u, 1431u, 1466u, 1485u, 1563u,
+    1595u, 1614u, 1657u, 1640u, 1625u, 1584u, 1564u, 1564u, 1595u, 1587u, 1542u,
+    1508u, 1492u, 1479u, 1474u, 1506u, 1520u, 1504u, 1508u, 1527u, 1585u, 1628u,
+    1716u, 1753u, 1790u, 1821u, 1818u, 1869u, 1884u, 1910u, 1909u, 1882u, 1830u,
+    1800u, 1769u, 1751u, 1715u, 1739u, 1726u, 1698u, 1668u, 1656u, 1655u, 1700u,
+    1752u, 1813u, 1872u, 1978u, 2054u, 2102u, 2168u, 2230u, 2340u, 2509u, 2563u,
+    2691u, 2794u, 2856u, 2935u, 2988u, 3092u, 3131u, 3220u, 3252u, 3271u, 3292u,
+    3342u, 3332u, 3357u, 3372u, 3362u, 3338u, 3322u, 3286u, 3292u, 3260u, 3232u,
+    3171u, 3099u, 3036u, 2977u, 2897u, 2808u, 2661u, 2581u, 2452u, 2366u, 2297u,
+    2182u, 2083u, 2037u, 1913u, 1855u, 1796u, 1755u, 1717u, 1715u, 1721u, 1734u,
+    1735u, 1736u, 1781u, 1807u, 1818u, 1863u, 1887u, 1904u, 1907u, 1945u, 1929u,
+    1963u, 1953u, 1908u, 1870u, 1834u, 1804u, 1764u, 1719u, 1704u, 1692u, 1708u,
+    1684u, 1653u, 1656u, 1695u, 1745u, 1820u, 1882u, 1976u, 2031u, 2103u, 2205u,
+    2272u, 2348u, 2458u, 2584u, 2692u, 2768u, 2820u, 2900u, 2991u, 3051u, 3101u,
+    3164u, 3215u, 3260u, 3297u, 3311u, 3348u, 3327u, 3314u, 3315u, 3310u, 3306u,
+    3288u, 3225u, 3206u, 3156u, 3139u, 3038u, 2987u, 2913u, 2820u, 2710u, 2620u,
+    2503u, 2346u, 2242u, 2089u, 1965u, 1878u, 1818u, 1773u, 1709u, 1612u, 1601u,
+    1561u, 1579u, 1619u, 1660u, 1707u, 1778u, 1810u, 1904u, 2002u, 2080u, 2168u,
+    2339u, 2404u, 2532u, 2617u, 2755u, 2854u, 2907u, 2983u, 3044u, 3121u, 3173u,
+    3180u, 3233u, 3255u, 3284u, 3257u, 3262u, 3272u, 3241u, 3213u, 3180u, 3142u,
+    3113u, 3050u, 2954u, 2819u, 2786u, 2696u, 2582u, 2446u, 2293u, 2220u, 1991u,
+    1801u, 1649u, 1552u, 1494u, 1418u, 1403u, 1345u, 1317u, 1298u, 1303u, 1302u,
+    1277u, 1324u, 1339u, 1333u, 1364u, 1400u, 1420u, 1417u, 1456u, 1476u, 1465u,
+    1466u, 1414u, 1395u, 1388u, 1324u, 1274u, 1255u, 1208u, 1158u, 1109u, 1071u,
+    1032u, 953u, 936u, 900u, 890u, 846u, 839u, 823u, 782u, 797u, 748u,
+    765u, 744u, 708u, 739u, 741u, 728u, 716u, 718u, 725u, 705u, 725u,
+    709u, 720u, 718u, 729u, 776u, 775u, 796u, 834u, 846u, 893u, 917u,
+    961u, 1053u, 1070u, 1087u, 1131u, 1208u, 1229u, 1287u, 1341u, 1386u, 1401u,
+    1370u, 1356u, 1353u, 1293u, 1247u, 1201u, 1167u, 1112u, 1042u, 1024u, 965u,
+    934u, 864u, 834u, 776u, 731u, 739u, 712u, 660u, 645u, 623u, 615u,
+    637u, 641u, 644u, 645u, 638u, 624u, 641u, 663u, 646u, 686u, 699u,
+    716u, 727u, 738u, 730u, 741u, 763u, 766u, 792u, 767u, 773u, 808u,
+    790u, 832u, 834u, 815u, 864u, 846u, 864u, 851u, 866u, 855u, 858u,
+    878u, 873u, 891u, 881u, 883u, 889u, 894u, 876u, 886u, 908u, 905u,
+    875u, 897u, 885u, 859u, 885u, 873u, 873u, 864u, 875u, 879u, 865u,
+    865u, 875u, 885u, 879u, 854u, 869u, 858u, 868u, 854u, 872u, 850u,
+    884u, 854u, 872u, 852u, 868u, 860u, 865u, 833u, 866u, 836u, 860u,
+    866u, 868u, 834u, 862u, 846u, 858u, 819u, 815u, 847u, 835u, 844u,
+    848u, 818u, 810u, 830u, 840u, 825u, 818u, 844u, 819u, 805u, 826u,
+    827u, 795u, 823u, 820u, 817u, 807u, 784u, 806u, 789u, 803u, 789u,
+    783u, 785u, 772u, 795u, 764u, 792u, 786u, 781u, 790u, 765u, 778u,
+    791u, 788u, 759u, 774u, 747u, 757u, 754u, 746u, 761u, 778u, 743u,
+    747u, 750u, 766u, 774u, 765u, 776u, 751u, 766u, 759u, 783u, 781u,
+    773u, 781u, 766u
+};
+
+static uint32_t g_lcg = 1u;
+
+/*!
+ * @brief The analog decoder: every letter A-Z in both directions under
+ * blur like the real sensor's, a plain track line, and the real passes.
+ */
+static void
+host_test_barcode_scan (void)
+{
+    static float32_t const blurs[]  = {4.5f, 6.5f};
+    static float32_t const ratios[] = {2.8f, 3.2f};
+    static uint16_t        bins[BARCODE_SCAN_MAX_BINS];
+    barcode_scan_result_t  result;
+    uint16_t               count;
+
+    for (uint32_t blur = 0u; blur < 2u; blur++)
+    {
+        for (uint32_t ratio = 0u; ratio < 2u; ratio++)
+        {
+            uint32_t good = 0u;
+
+            for (uint32_t index = 0u; index < 52u; index++)
+            {
+                /* Cast: index / 2 is 0..25. */
+                char letter = (char) ('A' + (char) (index / 2u));
+                bool b_rev  = (1u == (index % 2u));
+
+                count = host_scan_synth(letter, b_rev, ratios[ratio],
+                                        blurs[blur], SCAN_NARROW_MM, bins);
+
+                if (barcode_scan_decode(bins, count, &result)
+                    && (letter == result.letter))
+                {
+                    good++;
+                }
+                else
+                {
+                    printf("  scan miss '%c' rev %d blur %" PRIu32
+                           " ratio %" PRIu32 "\n", letter, b_rev ? 1 : 0,
+                           blur, ratio);
+                }
+            }
+
+            CHECK(52u == good);
+        }
+    }
+
+    /* The course's sample sheet (Barcode_Sample.pdf): "*A*" and "*Z*",
+     * wide = 3.0 x narrow, printed large (narrow 6.2 mm on A4) or small
+     * (3.1 mm). Both sizes, both directions.
+     */
+    for (uint32_t index = 0u; index < 8u; index++)
+    {
+        char      letter = (index < 4u) ? 'A' : 'Z';
+        bool      b_rev  = (1u == (index % 2u));
+        float32_t narrow = (0u == ((index / 2u) % 2u)) ? 3.1f : 6.2f;
+
+        count = host_scan_synth(letter, b_rev, 3.0f, blurs[1], narrow, bins);
+        CHECK(barcode_scan_decode(bins, count, &result)
+              && (letter == result.letter));
+    }
+
+    /* A black line (no barcode): nothing decoded. */
+    count = 0u;
+
+    for (float32_t along_mm = 0.0f;
+         along_mm < ((2.0f * SCAN_LEAD_MM) + SCAN_LINE_MM);
+         along_mm += SCAN_BIN_MM)
+    {
+        bool b_black = (along_mm >= SCAN_LEAD_MM)
+                       && (along_mm < (SCAN_LEAD_MM + SCAN_LINE_MM));
+
+        /* Cast: a 12-bit level. */
+        bins[count] = (uint16_t) (b_black ? SCAN_BLACK : SCAN_WHITE);
+        count++;
+    }
+
+    CHECK(!barcode_scan_decode(bins, count, &result));
+
+    CHECK(barcode_scan_decode(g_real_y, sizeof(g_real_y) / sizeof(g_real_y[0]),
+                              &result) && ('Y' == result.letter));
+    CHECK(barcode_scan_decode(g_drive_y,
+                              sizeof(g_drive_y) / sizeof(g_drive_y[0]),
+                              &result) && ('Y' == result.letter));
+    CHECK(barcode_scan_decode(g_drive_a,
+                              sizeof(g_drive_a) / sizeof(g_drive_a[0]),
+                              &result) && ('A' == result.letter));
+    CHECK((!barcode_scan_decode(g_real_a,
+                                sizeof(g_real_a) / sizeof(g_real_a[0]),
+                                &result))
+          || ('A' == result.letter));
+}
+
+/*!
+ * @brief Simulated barcode sensor readings of "*letter*", one per encoder
+ * count: Gaussian blur, a compressive response like the sensor's, noise.
+ *
+ * @param[in]  letter      'A'..'Z'.
+ * @param[in]  b_reversed  Read from the end.
+ * @param[in]  ratio       Wide/narrow ratio.
+ * @param[in]  blur_mm     Blur (full width at half maximum).
+ * @param[in]  narrow_mm   Narrow element width.
+ * @param[out] p_bins      The readings (BARCODE_SCAN_MAX_BINS room).
+ *
+ * @return The number of readings.
+ */
+static uint16_t
+host_scan_synth (char letter, bool b_reversed, float32_t ratio,
+                 float32_t blur_mm, float32_t narrow_mm, uint16_t * p_bins)
+{
+    uint8_t const symbols[3] =
+    {
+        code39_index('*'), code39_index(letter), code39_index('*')
+    };
+    float32_t widths[SCAN_ELEMENTS];
+    float32_t starts[SCAN_ELEMENTS];
+    float32_t position = SCAN_LEAD_MM;
+    float32_t sigma    = (blur_mm / SCAN_FWHM) * SQRT2_F;
+    uint32_t  element  = 0u;
+    uint32_t  count    = 0u;
+
+    for (uint32_t char_no = 0u; char_no < 3u; char_no++)
+    {
+        uint16_t pattern = code39_pattern(symbols[char_no]);
+
+        if (char_no > 0u)
+        {
+            widths[element] = narrow_mm;
+            element++;
+        }
+
+        for (uint32_t step = 0u; step < 9u; step++)
+        {
+            widths[element] = (0u != ((pattern >> (8u - step)) & 1u))
+                              ? (narrow_mm * ratio) : narrow_mm;
+            element++;
+        }
+    }
+
+    for (uint32_t index = 0u; index < SCAN_ELEMENTS; index++)
+    {
+        uint32_t from = b_reversed ? (SCAN_ELEMENTS - 1u - index) : index;
+
+        starts[index] = position;
+        position     += widths[from];
+    }
+
+    for (float32_t along_mm = 0.0f; (along_mm < (position + SCAN_LEAD_MM))
+         && (count < BARCODE_SCAN_MAX_BINS); along_mm += SCAN_BIN_MM)
+    {
+        float32_t cover = 0.0f;
+        int32_t   noise;
+
+        for (uint32_t index = 0u; index < SCAN_ELEMENTS; index += 2u)
+        {
+            float32_t end = (index + 1u < SCAN_ELEMENTS)
+                            ? starts[index + 1u] : position;
+
+            cover += 0.5f * (erff((end - along_mm) / sigma)
+                             - erff((starts[index] - along_mm) / sigma));
+        }
+
+        g_lcg = (g_lcg * LCG_MUL) + LCG_ADD;
+        /* Cast: noise 0..49 made signed, then centred on 0. */
+        noise = (int32_t) ((g_lcg >> LCG_SHIFT) % SCAN_NOISE)
+                - (int32_t) (SCAN_NOISE / 2u);
+        /* Cast: a 12-bit level plus a little noise. */
+        p_bins[count] = (uint16_t) (SCAN_WHITE
+                                    + ((SCAN_BLACK - SCAN_WHITE)
+                                       * powf(fmaxf(cover, 0.0f), SCAN_GAMMA))
+                                    + noise);
+        count++;
+    }
+
+    /* Cast: at most BARCODE_SCAN_MAX_BINS. */
+    return ((uint16_t) count);
+}
+
+/*!
+ * @brief Drive over a sine-shaped hump.
+ *
+ * @param[in]  height  Hump height in along_mm.
+ * @param[in]  length  Hump length in along_mm.
+ * @param[out] p_last  The last hump result.
+ *
+ * @return The number of humps reported.
+ */
+static int32_t
+host_drive_over (float32_t height, float32_t length,
+                 packed_hump_result_t * p_last)
+{
+    hump_detector_t hump;
+    int32_t         events = 0;
+
+    hump_init(&hump, 4.0f, 2.0f, 60.0f);
+
+    for (float32_t x_mm = 0.0f; x_mm <= (400.0f + length); x_mm += 2.0f)
+    {
+        float32_t            along = x_mm - 200.0f;
+        float32_t            slope = 0.0f;
+        packed_hump_result_t result;
+
+        if ((along >= 0.0f) && (along <= length))
+        {
+            slope = (((height / 2.0f)
+                      * sinf((2.0f * PI_F * along) / length)) * 2.0f * PI_F)
+                    / length;
+        }
+
+        result = hump_update(&hump, atanf(slope) * RAD2DEG, x_mm);
+
+        if (0u != result.f.valid)
+        {
+            events++;
+            *p_last = result;
+        }
+    }
+
+    return (events);
+}
+
+/*!
+ * @brief What the accelerometer "sees" while the car speeds up: a nose-up
+ * tilt only.
+ *
+ * @param[in] fake_deg  Peak fake tilt.
+ * @param[in] length    Distance over which it happens.
+ *
+ * @return The number of humps reported (should be 0).
+ */
+static int32_t
+host_speed_up_blip (float32_t fake_deg, float32_t length)
+{
+    hump_detector_t hump;
+    int32_t         events = 0;
+
+    hump_init(&hump, 4.0f, 2.0f, 60.0f);
+
+    for (float32_t x_mm = 0.0f; x_mm <= (400.0f + length); x_mm += 2.0f)
+    {
+        float32_t along = x_mm - 200.0f;
+        float32_t pitch = 0.0f;
+
+        if ((along >= 0.0f) && (along <= length))
+        {
+            pitch = fake_deg * sinf((PI_F * along) / length);
+        }
+
+        if (0u != hump_update(&hump, pitch, x_mm).f.valid)
+        {
+            events++;
+        }
+    }
+
+    return (events);
+}
+
+/*!
+ * @brief Hump detector: real humps reported, flat and blips rejected.
+ */
+static void
+host_test_hump (void)
+{
+    packed_hump_result_t result = { .raw = 0u };
+
+    CHECK(1 == host_drive_over(30.0f, 300.0f, &result));
+    CHECK((result.f.peak_mm >= 20u) && (result.f.peak_mm <= 32u));
+    CHECK(0 == host_drive_over(0.0f, 300.0f, &result));
+    CHECK(0 == host_drive_over(2.0f, 300.0f, &result));
+    CHECK(0 == host_speed_up_blip(6.0f, 150.0f));  /* Speeding up.  */
+    CHECK(0 == host_speed_up_blip(-6.0f, 150.0f)); /* Braking.      */
+}
+
+/*!
+ * @brief A simulated scan of a box, optionally with a wall on the left.
+ *
+ * @param[out] p_points     The scan.
+ * @param[in]  distance     Box distance in cm.
+ * @param[in]  half_width   Box half width in cm.
+ * @param[in]  b_wall_left  Add a wall at 45 cm on the left.
+ *
+ * @return The number of points.
+ */
+static uint8_t
+host_box_scan (obstacle_profile_point_t * p_points, float32_t distance,
+               float32_t half_width, bool b_wall_left)
+{
+    uint8_t count = 0u;
+
+    for (int32_t angle = -SCAN_LIMIT_DEG; angle <= SCAN_LIMIT_DEG;
+         angle += SCAN_STEP_DEG)
+    {
+        float32_t radians = angle * DEG2RAD;
+        float32_t range   = distance / cosf(radians);
+        float32_t lateral = range * sinf(radians);
+        uint16_t  reading = DISTANCE_NONE_CM;
+
+        if (fabsf(lateral) <= half_width)
+        {
+            /* Cast: a range below 100 cm fits uint16_t. */
+            reading = (uint16_t) (range + 0.5f);
+        }
+        else if (b_wall_left && (angle > 0))
+        {
+            reading = WALL_CM;
+        }
+        else
+        {
+            /* Nothing there. */
+        }
+
+        /* Cast: angle is -45..45. */
+        p_points[count].angle_deg   = (int8_t) angle;
+        p_points[count].distance_cm = reading;
+        count++;
+    }
+
+    return (count);
+}
+
+/*!
+ * @brief Obstacle profile: width, distance, wall not merged, empty scan.
+ */
+static void
+host_test_obstacle (void)
+{
+    obstacle_profile_point_t  points[SCAN_POINTS];
+    packed_obstacle_profile_t profile;
+    uint8_t                   count = host_box_scan(points, 30.0f, 10.0f,
+                                                    false);
+
+    profile = obstacle_profile_build(points, count, 100u, 15u, 8u, NULL,
+                                     NULL);
+    CHECK((0u != profile.f.valid) && (30u == profile.f.distance_cm));
+    CHECK((profile.f.width_cm >= 15u) && (profile.f.width_cm <= 20u));
+    count   = host_box_scan(points, 30.0f, 10.0f, true);
+    profile = obstacle_profile_build(points, count, 100u, 15u, 8u, NULL,
+                                     NULL);
+    CHECK((0u != profile.f.valid) && (0u == profile.f.side_left)
+          && (profile.f.width_cm <= 20u));            /* Wall not merged. */
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        points[index].distance_cm = DISTANCE_NONE_CM;
+    }
+
+    CHECK(0u == obstacle_profile_build(points, count, 100u, 15u, 8u, NULL,
+                                       NULL).f.valid);
+}
+
+/*!
+ * @brief Motion calibration maths: along_mm per count and track width.
+ */
+static void
+host_test_motion_calc (void)
+{
+    float32_t const       mm_per_count = 0.4f;
+    float32_t const       width        = 130.0f;
+    float32_t const       per_degree   = ((PI_F * width) / 360.0f)
+                                         / mm_per_count;
+    /* Cast: 400 degrees of counts, a few hundred, fits int32_t. */
+    int32_t const         total        = (int32_t) (400.0f * per_degree);
+    motion_calc_tracker_t tracker;
+
+    CHECK(fabsf(motion_calc_mm_per_count(60.0f, 25.0f, 700.0f, 15.0f)
+                - 0.5f) < 1e-6f);
+    CHECK(motion_calc_mm_per_count(60.0f, 50.0f, 700.0f, 15.0f) <= 0.0f);
+    motion_calc_tracker_init(&tracker);
+
+    for (int32_t count = 0; count < total; count++)
+    {
+        float32_t heading = fmodf(count / per_degree, 360.0f);
+        bool      b_black = fminf(fabsf(heading - 4.6f),
+                                  fabsf(heading - 184.6f)) < 1.5f;
+
+        (void) motion_calc_tracker_add(&tracker, count, b_black, 3u);
+    }
+
+    CHECK(2u == tracker.found);
+    CHECK(fabsf(motion_calc_track_width(tracker.mids[1] - tracker.mids[0],
+                                        mm_per_count) - width) < 1.0f);
+}
+
+/*!
+ * @brief Line logic: steering sign, lost, crossing/junction, off track.
+ */
+static void
+host_test_line (void)
+{
+    uint16_t const       white[LINE_LOGIC_SENSORS]     = {200u, 200u, 200u};
+    uint16_t const       black[LINE_LOGIC_SENSORS]     = {3800u, 3800u,
+                                                          3800u};
+    uint16_t const       under_mid[LINE_LOGIC_SENSORS]  = {200u, 3800u,
+                                                           200u};
+    uint16_t const       under_edge[LINE_LOGIC_SENSORS] = {3800u, 200u,
+                                                           200u};
+    uint16_t const       both[LINE_LOGIC_SENSORS]       = {3800u, 3800u,
+                                                           200u};
+    uint16_t const       dark[LINE_LOGIC_SENSORS]       = {4000u, 4000u,
+                                                           4000u};
+    line_logic_calib_t   cal;
+    line_logic_t         logic;
+    packed_line_status_t status;
+    float32_t            error = 1.0f;
+    uint32_t             junctions = 0u;
+
+    line_logic_calib_begin(&cal);
+    line_logic_calib_feed(&cal, white);
+    line_logic_calib_feed(&cal, black);
+    CHECK((line_logic_calib_finish(&cal)) && (cal.outer_ok));
+    line_logic_init(&logic, &cal, 0u);
+
+    status = line_logic_update(&logic, white, 10u, 0.0f, &error);
+    CHECK((0u == status.f.lost) && (fabsf(error) < 1e-6f));   /* Centred. */
+    status = line_logic_update(&logic, under_mid, 20u, 1.0f, &error);
+    CHECK((error > 0.5f)                                    /* Left: +. */
+          && (packed_sign_extend(status.f.error, LINE_ERROR_BITS) > 7));
+    status = line_logic_update(&logic, under_edge, 30u, 2.0f, &error);
+    CHECK((error < -0.5f)                                   /* Right: -. */
+          && (packed_sign_extend(status.f.error, LINE_ERROR_BITS) < -7)
+          && (0u == status.f.last_side));
+    status = line_logic_update(&logic, white, 40u, 3.0f, &error);
+    CHECK(0u == status.f.lost);
+    status = line_logic_update(&logic, white, 800u, 4.0f, &error);
+    CHECK(0u != status.f.lost);                           /* Blind 700 ms. */
+
+    /* Crossing: both black -> crossing; a junction after 12 along_mm, once. */
+    line_logic_reset(&logic, 1000u);
+
+    for (uint32_t step = 0u; step < 10u; step++)
+    {
+        status = line_logic_update(&logic, both, 1000u + (step * 10u),
+                                   100.0f + (step * 2.0f), &error);
+        CHECK(0u != status.f.crossing);
+        junctions += status.f.junction;
+    }
+
+    CHECK(1u == junctions);
+
+    /* Off track: all dark for 600 ms. */
+    line_logic_reset(&logic, 2000u);
+    status = line_logic_update(&logic, dark, 2000u, 200.0f, &error);
+    CHECK(0u == status.f.off_track);
+    status = line_logic_update(&logic, dark, 2700u, 201.0f, &error);
+    CHECK(0u != status.f.off_track);
+}
+
+/*!
+ * @brief MQTT frames: round trip, spare bits, the reference frame bytes,
+ * and command validation.
+ */
+static void
+host_test_frames (void)
+{
+    /* The frame the PC decoder (tools/decode_frames.py) is checked with. */
+    static uint8_t const expected[TELEMETRY_FRAME_BYTES] =
+    {
+        0x39u, 0x09u, 0xA1u, 0x4Du, 0x7Eu, 0xFFu, 0xF5u,
+        0x0Cu, 0x63u, 0x7Fu, 0xF3u, 0x91u, 0xFFu, 0x80u
+    };
+    frame_telemetry_t sent =
+    {
+        .seq = 200u, .state = STATE_FOLLOW, .stop_reason = STOP_OFF_TRACK,
         .pending_nav = NAV_RIGHT, .faults = FAULT_IMU | FAULT_WIFI_LOST,
-        .speed_left = -321, .speed_right = 1023, .distance_cm = 54321,
-        .line_error = -15, .line_lost = true, .crossing = false, .off_track = true,
-        .obstacle_cm = 511, .pitch_half_deg = -100, .barcode_symbol = 35, .hump_peak_mm = 255,
-    }, u;
-    uint8_t buf[TELEMETRY_FRAME_BYTES];
-    frame_pack_telemetry(&t, buf);
-    memset(&u, 0, sizeof u);
-    CHECK(frame_unpack_telemetry(buf, &u));
-    CHECK(u.seq == 200 && u.state == STATE_FOLLOW && u.stop_reason == STOP_OFF_TRACK);
-    CHECK(u.pending_nav == NAV_RIGHT && u.faults == (FAULT_IMU | FAULT_WIFI_LOST));
-    CHECK(u.speed_left == -321 && u.speed_right == 1023 && u.distance_cm == 54321);
-    CHECK(u.line_error == -15 && u.line_lost && !u.crossing && u.off_track);
-    CHECK(u.obstacle_cm == 511 && u.pitch_half_deg == -100);
-    CHECK(u.barcode_symbol == 35 && u.hump_peak_mm == 255);
-    CHECK((buf[TELEMETRY_FRAME_BYTES - 1] & 0x7F) == 0);    /* 7 spare bits stay zero */
-    printf("sample telemetry frame: ");                     /* checked by the PC decoder */
-    for (int i = 0; i < TELEMETRY_FRAME_BYTES; i++) printf("%02x", buf[i]);
+        .speed_left = -321, .speed_right = 1023, .distance_cm = 54321u,
+        .line_error = -15, .line_lost = true, .crossing = false,
+        .off_track = true, .obstacle_cm = 511u, .pitch_half_deg = -100,
+        .barcode_symbol = 35u, .hump_peak_mm = 255u
+    };
+    frame_telemetry_t got;
+    frame_command_t   command;
+    uint8_t           buf[TELEMETRY_FRAME_BYTES];
+    uint8_t           byte;
+
+    frame_pack_telemetry(&sent, buf);
+    memset(&got, 0, sizeof(got));
+    CHECK(frame_unpack_telemetry(buf, &got));
+    CHECK((200u == got.seq) && (STATE_FOLLOW == got.state)
+          && (STOP_OFF_TRACK == got.stop_reason));
+    CHECK((NAV_RIGHT == got.pending_nav)
+          && ((FAULT_IMU | FAULT_WIFI_LOST) == got.faults));
+    CHECK((-321 == got.speed_left) && (1023 == got.speed_right)
+          && (54321u == got.distance_cm));
+    CHECK((-15 == got.line_error) && (got.line_lost) && (!got.crossing)
+          && (got.off_track));
+    CHECK((511u == got.obstacle_cm) && (-100 == got.pitch_half_deg));
+    CHECK((35u == got.barcode_symbol) && (255u == got.hump_peak_mm));
+    CHECK(0u == (buf[TELEMETRY_FRAME_BYTES - 1u] & 0x7Fu)); /* Spare bits. */
+    CHECK(0 == memcmp(buf, expected, sizeof(buf)));    /* Wire unchanged. */
+    printf("sample telemetry frame: ");
+
+    for (uint32_t index = 0u; index < TELEMETRY_FRAME_BYTES; index++)
+    {
+        printf("%02x", buf[index]);
+    }
+
     printf("\n");
 
-    command_t c;
-    uint8_t b = frame_pack_command(RCMD_NAV, NAV_LEFT);
-    CHECK(frame_unpack_command(&b, 1, &c) && c.f.cmd == RCMD_NAV && c.f.arg == NAV_LEFT);
-    b = frame_pack_command(RCMD_NAV, 7);
-    CHECK(!frame_unpack_command(&b, 1, &c));                /* invalid nav */
-    b = 0;
-    CHECK(!frame_unpack_command(&b, 1, &c));
-    CHECK(c.raw == (uint8_t)((RCMD_NAV << 5) | NAV_LEFT));  /* bit-field view == shifts */
+    byte = frame_pack_command(RCMD_NAV, NAV_LEFT);
+    CHECK((frame_unpack_command(&byte, 1u, &command))
+          && (RCMD_NAV == command.f.cmd) && (NAV_LEFT == command.f.arg));
+    /* Cast: the expected command byte, built by hand. */
+    CHECK(command.raw == (uint8_t) ((RCMD_NAV << 5u) | NAV_LEFT));
+    byte = frame_pack_command(RCMD_NAV, 7u);
+    CHECK(!frame_unpack_command(&byte, 1u, &command));      /* Bad nav.  */
+    byte = 0u;
+    CHECK(!frame_unpack_command(&byte, 1u, &command));      /* No command. */
+}
 
-    /* bit-field records: sign and width */
-    motion_cmd_t m = { .raw = 0 };
-    m.f.left = -1023; m.f.right = 1023; m.f.mode = MOTION_DUTY;
-    CHECK(m.f.left == -1023 && m.f.right == 1023 && m.f.mode == MOTION_DUTY);
-    line_status_t ls = { .raw = 0 };
-    ls.f.error = -15;
-    CHECK(ls.f.error == -15);
+/*!
+ * @brief Packed records: signed fields, widths and the fault mask.
+ */
+static void
+host_test_packing (void)
+{
+    packed_motion_cmd_t  cmd  = { .raw = 0u };
+    packed_line_status_t line = { .raw = 0u };
+    packed_imu_status_t  imu  = { .raw = 0u };
+
+    cmd.f.left  = packed_to_field(-1023, SPEED_FIELD_BITS);
+    cmd.f.right = packed_to_field(1023, SPEED_FIELD_BITS);
+    cmd.f.mode  = MOTION_DUTY;
+    CHECK((-1023 == packed_sign_extend(cmd.f.left, SPEED_FIELD_BITS))
+          && (1023 == packed_sign_extend(cmd.f.right, SPEED_FIELD_BITS))
+          && (MOTION_DUTY == cmd.f.mode));
+    line.f.error = packed_to_field(-15, LINE_ERROR_BITS);
+    CHECK(-15 == packed_sign_extend(line.f.error, LINE_ERROR_BITS));
+    imu.f.pitch_half_deg = packed_to_field(-128, IMU_PITCH_BITS);
+    imu.f.yaw_rate_dps   = packed_to_field(511, IMU_YAW_BITS);
+    CHECK((-128 == packed_sign_extend(imu.f.pitch_half_deg, IMU_PITCH_BITS))
+          && (511 == packed_sign_extend(imu.f.yaw_rate_dps, IMU_YAW_BITS)));
+    CHECK(0u == imu.f.accel_16th_g);              /* Neighbours untouched. */
+    CHECK(-7 == packed_clamp_i32(-9, -7, 7));
 
     faults_set(FAULT_NO_ECHO | FAULT_IMU);
     faults_clear(FAULT_IMU);
-    CHECK(faults_get() == FAULT_NO_ECHO && faults_any(FAULT_NO_ECHO) && !faults_any(FAULT_IMU));
+    CHECK((FAULT_NO_ECHO == faults_get()) && (faults_any(FAULT_NO_ECHO))
+          && (!faults_any(FAULT_IMU)));
 }
 
-int main(void) {
-    struct { const char *name; void (*fn)(void); } tests[] = {
-        {"code39", test_code39}, {"hump", test_hump}, {"obstacle profile", test_obstacle},
-        {"motion calc", test_motion_calc}, {"line logic", test_line}, {"frames + packing", test_frames},
-    };
-    for (unsigned i = 0; i < sizeof tests / sizeof *tests; i++) {
-        int before = failures;
-        tests[i].fn();
-        printf("%-18s %s\n", tests[i].name, failures == before ? "PASS" : "FAIL");
-    }
-    printf("%d checks, %d failed\n", checks, failures);
-    return failures ? 1 : 0;
-}
+/*** end of file ***/

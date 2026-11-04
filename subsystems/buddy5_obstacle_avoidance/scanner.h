@@ -1,34 +1,34 @@
-/*
- * scanner.h - Buddy 5: ultrasonic + servo: obstacle watch, profiling scan, bypass.
+/** @file scanner.h
  *
- * ISR -> task: the ECHO pin interrupts on both edges; the falling edge sends the
- * pulse width (us, clamped to 16 bits) to the waiting task with a FreeRTOS task
- * notification (eSetValueWithOverwrite). No busy-waiting on the echo.
- * The scanner task pings every PING_PERIOD_MS and publishes a packed
- * obstacle_status_t. The ultrasonic is shared with the controller's scan, so a
- * mutex guards each ping.
+ * @brief Buddy 5: ultrasonic + servo: obstacle watch, profiling scan,
+ * bypass.
+ *
+ * ISR to task: the ECHO pin interrupts on both edges; the falling edge sends
+ * the pulse width (us, clamped to 16 bits) to the waiting task with a
+ * FreeRTOS task notification (eSetValueWithOverwrite). No busy-waiting on
+ * the echo. The scanner task pings every PING_PERIOD_MS and publishes a
+ * packed obstacle status. The ultrasonic is shared with the controller's
+ * scan, so a mutex guards each ping.
  */
+
 #ifndef SCANNER_H
 #define SCANNER_H
 
 #include <stdbool.h>
+#include "motion.h"
 #include "packed.h"
 
-void scanner_init(void);
-void scanner_start_task(void);
+void                      scanner_init(void);
+void                      scanner_start_task(void);
+packed_obstacle_status_t  scanner_get_status(void);
+uint16_t                  scanner_ping_cm(uint16_t max_cm);
+void                      scanner_point(int32_t degrees);
+packed_obstacle_profile_t scanner_scan(int16_t * p_left_extent_cm,
+                                       int16_t * p_right_extent_cm);
+bool scanner_bypass(packed_obstacle_profile_t const * p_profile,
+                    int16_t left_extent_cm, int16_t right_extent_cm,
+                    motion_abort_fn_t p_abort);
 
-obstacle_status_t scanner_get_status(void);
+#endif /* SCANNER_H */
 
-/* One ping, max_cm range. Returns cm, or DISTANCE_NONE_CM if nothing in range. */
-uint16_t scanner_ping_cm(uint16_t max_cm);
-
-void scanner_point(int deg);                         /* calm move, + = left */
-
-/* Blocking (controller task): coarse + fine sweep. */
-obstacle_profile_t scanner_scan(int16_t *left_extent_cm, int16_t *right_extent_cm);
-
-/* Blocking: drive around on the profile's side and find the line again. */
-bool scanner_bypass(const obstacle_profile_t *p, int16_t left_extent_cm,
-                    int16_t right_extent_cm, bool (*abort)(void));
-
-#endif
+/*** end of file ***/

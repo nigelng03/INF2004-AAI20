@@ -1,154 +1,384 @@
-#include "code39.h"
+/** @file code39.c
+ *
+ * @brief Code 39 decoder (both reading directions) and a test encoder.
+ *
+ * Reference: Code 39 symbology, ISO/IEC 16388.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
 #include <string.h>
+#include "code39.h"
+
+#define ELEMENTS_PER_CHAR  9u     /* 5 bars + 4 spaces.              */
+#define WIDE_PER_CHAR      3u     /* Exactly 3 of the 9 are wide.    */
+#define CHAR_PITCH         10u    /* 9 elements + 1 inter-char gap.  */
+#define MIN_CODE_ELEMENTS  29u    /* "*", one character, "*".        */
+#define REVERSE_MAX        64u    /* Reverse buffer; codes are short. */
+#define STAR_INDEX         39u
+#define RATIO_SCALE        10u
+#define NARROW_WIDTH       1u
+#define WIDE_WIDTH         3u
+#define FIRST_ELEMENT_BIT  8u
+#define WIDTH_MAX          0xFFFFu
+#define DECODE_FAILED      (-1)
+#define GUARD_CHARS        2u     /* The two '*' marks.              */
 
 /* 9 elements: bar, space, bar, space, bar, space, bar, space, bar.
- * Bit 8 = first element ... bit 0 = last; 1 = wide. Exactly 3 bits set. */
-static const char SYMBOLS[CODE39_SYMBOLS + 1] =
+ * Bit 8 = first element ... bit 0 = last; 1 = wide. Exactly 3 bits set.
+ */
+static char const     g_symbols[CODE39_SYMBOLS + 1u] =
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. *$/+%";
 
-static const uint16_t PATTERNS[CODE39_SYMBOLS] = {
-    0x034, 0x121, 0x061, 0x160, 0x031, 0x130, 0x070, 0x025, 0x124, 0x064, /* 0-9 */
-    0x109, 0x049, 0x148, 0x019, 0x118, 0x058, 0x00D, 0x10C, 0x04C, 0x01C, /* A-J */
-    0x103, 0x043, 0x142, 0x013, 0x112, 0x052, 0x007, 0x106, 0x046, 0x016, /* K-T */
-    0x181, 0x0C1, 0x1C0, 0x091, 0x190, 0x0D0,                             /* U-Z */
-    0x085, 0x184, 0x0C4, 0x094, 0x0A8, 0x0A2, 0x08A, 0x02A                /* -. *$/+% */
+static uint16_t const g_patterns[CODE39_SYMBOLS] =
+{
+    0x034u, 0x121u, 0x061u, 0x160u, 0x031u,         /* 0-4.       */
+    0x130u, 0x070u, 0x025u, 0x124u, 0x064u,         /* 5-9.       */
+    0x109u, 0x049u, 0x148u, 0x019u, 0x118u,         /* A-E.       */
+    0x058u, 0x00Du, 0x10Cu, 0x04Cu, 0x01Cu,         /* F-J.       */
+    0x103u, 0x043u, 0x142u, 0x013u, 0x112u,         /* K-O.       */
+    0x052u, 0x007u, 0x106u, 0x046u, 0x016u,         /* P-T.       */
+    0x181u, 0x0C1u, 0x1C0u, 0x091u, 0x190u, 0x0D0u, /* U-Z.       */
+    0x085u, 0x184u, 0x0C4u, 0x094u,                 /* - . space *. */
+    0x0A8u, 0x0A2u, 0x08Au, 0x02Au                  /* $ / + %.   */
 };
 
-#define STAR_INDEX 39
+static int32_t code39_decode_char(uint16_t const * p_widths,
+                                  uint8_t min_ratio_x10);
+static int32_t code39_decode_direction(uint16_t const * p_widths,
+                                       uint16_t count, uint8_t min_ratio_x10,
+                                       uint8_t * p_out, uint8_t max_out);
 
-char code39_char(uint8_t index) {
-    return index < CODE39_SYMBOLS ? SYMBOLS[index] : '?';
+/*!
+ * @brief Symbol index to ASCII character.
+ *
+ * @param[in] index  Symbol index 0..43.
+ *
+ * @return The character, or '?' if the index is out of range.
+ */
+char
+code39_char (uint8_t index)
+{
+    return ((index < CODE39_SYMBOLS) ? g_symbols[index] : '?');
 }
 
-uint8_t code39_index(char c) {
-    for (uint8_t i = 0; i < CODE39_SYMBOLS; i++) {
-        if (SYMBOLS[i] == c) {
-            return i;
+/*!
+ * @brief The 9-element wide/narrow pattern of a symbol.
+ *
+ * @param[in] index  Symbol index 0..43.
+ *
+ * @return Bit 8 = first element ... bit 0 = last, 1 = wide; 0 if the index
+ *         is out of range.
+ */
+uint16_t
+code39_pattern (uint8_t index)
+{
+    return ((index < CODE39_SYMBOLS) ? g_patterns[index] : 0u);
+}
+
+/*!
+ * @brief ASCII character to symbol index.
+ *
+ * @param[in] character  The character.
+ *
+ * @return Its index 0..43, or CODE39_NO_SYMBOL.
+ */
+uint8_t
+code39_index (char character)
+{
+    uint8_t result = CODE39_NO_SYMBOL;
+
+    for (uint8_t index = 0u; (index < CODE39_SYMBOLS)
+         && (CODE39_NO_SYMBOL == result); index++)
+    {
+        if (g_symbols[index] == character)
+        {
+            result = index;
         }
     }
-    return CODE39_NO_SYMBOL;
+
+    return (result);
 }
 
-uint16_t code39_merge_glitches(uint16_t *w, uint16_t n, uint16_t min_width) {
-    int changed = 1;
-    while (changed && n > 2) {
-        changed = 0;
-        for (uint16_t i = 1; i + 1 < n; i++) {
-            if (w[i] < min_width) {
-                uint32_t merged = (uint32_t)w[i - 1] + w[i] + w[i + 1];
-                w[i - 1] = merged > 0xFFFF ? 0xFFFF : (uint16_t)merged;
-                memmove(&w[i], &w[i + 2], (size_t)(n - i - 2) * sizeof(uint16_t));
-                n -= 2;
-                changed = 1;
-                break;
+/*!
+ * @brief Merge noise pulses shorter than min_width into their neighbours.
+ *
+ * @param[in,out] p_widths   Alternating element widths (edited in place).
+ * @param[in]     count      Number of widths.
+ * @param[in]     min_width  Narrower elements are noise.
+ *
+ * @return The new number of widths.
+ */
+uint16_t
+code39_merge_glitches (uint16_t * p_widths, uint16_t count,
+                       uint16_t min_width)
+{
+    uint32_t length    = count;
+    bool     b_changed = true;
+
+    while (b_changed && (length > 2u))
+    {
+        uint32_t index = 1u;
+
+        b_changed = false;
+
+        while ((!b_changed) && ((index + 1u) < length))
+        {
+            if (p_widths[index] < min_width)
+            {
+                uint32_t merged = (uint32_t) p_widths[index - 1u]  /* Cast. */
+                                  + p_widths[index] + p_widths[index + 1u];
+
+                /* Cast: merged is limited to 0xFFFF first. */
+                p_widths[index - 1u] = (uint16_t) ((merged > WIDTH_MAX)
+                                                   ? WIDTH_MAX : merged);
+                memmove(&p_widths[index], &p_widths[index + 2u],
+                        (length - index - 2u) * sizeof(uint16_t));
+                length   -= 2u;
+                b_changed = true;
+            }
+            else
+            {
+                index++;
             }
         }
     }
-    /* glitches at either end: drop them together with their neighbour */
-    while (n >= 2 && w[0] < min_width) {
-        memmove(&w[0], &w[2], (size_t)(n - 2) * sizeof(uint16_t));
-        n -= 2;
+
+    /* Glitches at either end: drop them together with their neighbour. */
+    while ((length >= 2u) && (p_widths[0] < min_width))
+    {
+        memmove(&p_widths[0], &p_widths[2], (length - 2u) * sizeof(uint16_t));
+        length -= 2u;
     }
-    while (n >= 2 && w[n - 1] < min_width) {
-        n -= 2;
+
+    while ((length >= 2u) && (p_widths[length - 1u] < min_width))
+    {
+        length -= 2u;
     }
-    return n;
+
+    /* Cast: length never grows above the uint16_t count it started from. */
+    return ((uint16_t) length);
 }
 
-/* Classify 9 widths: the 3 widest are wide. Returns symbol index or -1. */
-static int decode_char(const uint16_t *g, uint8_t min_ratio_x10) {
-    uint8_t order[9];
-    for (uint8_t i = 0; i < 9; i++) {
-        order[i] = i;
-    }
-    /* insertion sort by width (9 elements) */
-    for (uint8_t i = 1; i < 9; i++) {
-        uint8_t key = order[i];
-        int8_t j = (int8_t)(i - 1);
-        while (j >= 0 && g[order[j]] > g[key]) {
-            order[j + 1] = order[j];
-            j--;
+/*!
+ * @brief Decode alternating bar/space widths (starting and ending with a
+ * bar), trying both reading directions.
+ *
+ * @param[in]  p_widths       The widths.
+ * @param[in]  count          Number of widths.
+ * @param[in]  min_ratio_x10  A wide element must be at least this/10 times
+ *                            the widest narrow one (15 = 1.5x).
+ * @param[out] p_out          Symbol indices between the * marks.
+ * @param[in]  max_out        Room in p_out.
+ *
+ * @return The number of characters, or -1 if invalid.
+ */
+int32_t
+code39_decode (uint16_t const * p_widths, uint16_t count,
+               uint8_t min_ratio_x10, uint8_t * p_out, uint8_t max_out)
+{
+    int32_t result = code39_decode_direction(p_widths, count, min_ratio_x10,
+                                             p_out, max_out);
+
+    if ((result < 0) && (count <= REVERSE_MAX))
+    {
+        uint16_t reversed[REVERSE_MAX];
+
+        for (uint32_t index = 0u; index < count; index++)
+        {
+            reversed[index] = p_widths[count - 1u - index];
         }
-        order[j + 1] = key;
+
+        result = code39_decode_direction(reversed, count, min_ratio_x10,
+                                         p_out, max_out);
     }
-    uint32_t narrow_max = g[order[5]];
-    uint32_t wide_min = g[order[6]];
-    if (wide_min * 10u < narrow_max * min_ratio_x10) {
-        return -1;
-    }
-    uint16_t bits = 0;
-    for (uint8_t k = 6; k < 9; k++) {
-        bits |= (uint16_t)(1u << (8 - order[k]));
-    }
-    for (int s = 0; s < CODE39_SYMBOLS; s++) {
-        if (PATTERNS[s] == bits) {
-            return s;
-        }
-    }
-    return -1;
+
+    return (result);
 }
 
-static int decode_direction(const uint16_t *w, uint16_t n, uint8_t min_ratio_x10,
-                            uint8_t *out, uint8_t max_out) {
-    if (n < 29 || (n + 1) % 10 != 0) {
-        return -1;
-    }
-    uint16_t chars = (uint16_t)((n + 1) / 10);
-    uint8_t first = 0, count = 0;
-    for (uint16_t c = 0; c < chars; c++) {
-        int s = decode_char(&w[c * 10], min_ratio_x10);
-        if (s < 0) {
-            return -1;
+/*!
+ * @brief Encode text into widths (narrow = 1 unit, wide = 3), for tests.
+ *
+ * @param[in]  p_text     The characters between the * marks.
+ * @param[out] p_widths   Receives the widths.
+ * @param[in]  max_count  Room in p_widths.
+ *
+ * @return The number of widths written, or 0 if it doesn't fit or a
+ *         character has no Code 39 symbol.
+ */
+uint16_t
+code39_encode (char const * p_text, uint16_t * p_widths, uint16_t max_count)
+{
+    size_t   length = strlen(p_text);
+    uint32_t count  = 0u;
+    bool     b_ok   = true;
+
+    for (size_t index = 0u; b_ok && (index < (length + GUARD_CHARS));
+         index++)
+    {
+        char     character = ((0u == index) || ((length + 1u) == index))
+                             ? '*' : p_text[index - 1u];
+        uint8_t  symbol    = code39_index(character);
+        uint32_t needed    = (index > 0u) ? CHAR_PITCH : ELEMENTS_PER_CHAR;
+
+        if (CODE39_NO_SYMBOL == symbol)
+        {
+            b_ok = false;
         }
-        if (c == 0) {
-            first = (uint8_t)s;
-        } else if (c == chars - 1) {
-            if (first != STAR_INDEX || s != STAR_INDEX) {
-                return -1;
+        else if ((count + needed) > max_count)
+        {
+            b_ok = false;
+        }
+        else
+        {
+            if (index > 0u)
+            {
+                p_widths[count] = NARROW_WIDTH;   /* Inter-character gap. */
+                count++;
             }
-        } else {
-            if (count >= max_out) {
-                return -1;
+
+            for (uint32_t step = 0u; step < ELEMENTS_PER_CHAR; step++)
+            {
+                uint32_t bit = FIRST_ELEMENT_BIT - step;
+
+                p_widths[count] = (0u != ((g_patterns[symbol] >> bit) & 1u))
+                                  ? WIDE_WIDTH : NARROW_WIDTH;
+                count++;
             }
-            out[count++] = (uint8_t)s;
         }
     }
-    return count;
+
+    /* Cast: count <= max_count, a uint16_t. */
+    return (b_ok ? (uint16_t) count : 0u);
 }
 
-int code39_decode(const uint16_t *widths, uint16_t n, uint8_t min_ratio_x10,
-                  uint8_t *out, uint8_t max_out) {
-    int r = decode_direction(widths, n, min_ratio_x10, out, max_out);
-    if (r >= 0) {
-        return r;
+/*!
+ * @brief Classify 9 widths: the 3 widest are wide.
+ *
+ * @param[in] p_widths       9 element widths.
+ * @param[in] min_ratio_x10  Required wide/narrow contrast x10.
+ *
+ * @return The symbol index, or -1.
+ */
+static int32_t
+code39_decode_char (uint16_t const * p_widths, uint8_t min_ratio_x10)
+{
+    uint8_t  order[ELEMENTS_PER_CHAR];
+    uint32_t narrow_max;
+    uint32_t wide_min;
+    uint16_t bits   = 0u;
+    int32_t  result = DECODE_FAILED;
+
+    for (uint8_t index = 0u; index < ELEMENTS_PER_CHAR; index++)
+    {
+        order[index] = index;
     }
-    if (n > 64) {
-        return -1;                 /* reverse buffer limit; real codes are short */
+
+    /* Insertion sort of the element indices by width. */
+    for (uint32_t index = 1u; index < ELEMENTS_PER_CHAR; index++)
+    {
+        uint8_t  key  = order[index];
+        uint32_t slot = index;
+
+        while ((slot > 0u) && (p_widths[order[slot - 1u]] > p_widths[key]))
+        {
+            order[slot] = order[slot - 1u];
+            slot--;
+        }
+
+        order[slot] = key;
     }
-    uint16_t rev[64];
-    for (uint16_t i = 0; i < n; i++) {
-        rev[i] = widths[n - 1 - i];
+
+    narrow_max = p_widths[order[ELEMENTS_PER_CHAR - WIDE_PER_CHAR - 1u]];
+    wide_min   = p_widths[order[ELEMENTS_PER_CHAR - WIDE_PER_CHAR]];
+
+    if ((wide_min * RATIO_SCALE) >= (narrow_max * min_ratio_x10))
+    {
+        for (uint32_t rank = ELEMENTS_PER_CHAR - WIDE_PER_CHAR;
+             rank < ELEMENTS_PER_CHAR; rank++)
+        {
+            /* Cast: a single bit 0..8 fits 16 bits. */
+            bits |= (uint16_t) (1u << (FIRST_ELEMENT_BIT - order[rank]));
+        }
+
+        for (uint32_t symbol = 0u; (symbol < CODE39_SYMBOLS)
+             && (DECODE_FAILED == result); symbol++)
+        {
+            if (g_patterns[symbol] == bits)
+            {
+                /* Cast: symbol is 0..43. */
+                result = (int32_t) symbol;
+            }
+        }
     }
-    return decode_direction(rev, n, min_ratio_x10, out, max_out);
+
+    return (result);
 }
 
-uint16_t code39_encode(const char *text, uint16_t *widths, uint16_t max) {
-    uint16_t n = 0;
-    size_t len = strlen(text);
-    for (size_t i = 0; i < len + 2; i++) {
-        char c = (i == 0 || i == len + 1) ? '*' : text[i - 1];
-        uint8_t s = code39_index(c);
-        if (s == CODE39_NO_SYMBOL) {
-            return 0;
+/*!
+ * @brief Decode one reading direction: "*", characters, "*".
+ *
+ * @param[in]  p_widths       The widths.
+ * @param[in]  count          Number of widths.
+ * @param[in]  min_ratio_x10  Required wide/narrow contrast x10.
+ * @param[out] p_out          Symbol indices between the * marks.
+ * @param[in]  max_out        Room in p_out.
+ *
+ * @return The number of characters, or -1 if invalid.
+ */
+static int32_t
+code39_decode_direction (uint16_t const * p_widths, uint16_t count,
+                         uint8_t min_ratio_x10, uint8_t * p_out,
+                         uint8_t max_out)
+{
+    int32_t result = DECODE_FAILED;
+
+    if ((count >= MIN_CODE_ELEMENTS) && (0u == ((count + 1u) % CHAR_PITCH)))
+    {
+        uint32_t chars = (count + 1u) / CHAR_PITCH;
+        uint32_t found = 0u;
+        int32_t  first = DECODE_FAILED;
+        bool     b_ok  = true;
+
+        for (uint32_t index = 0u; b_ok && (index < chars); index++)
+        {
+            int32_t symbol = code39_decode_char(&p_widths[index * CHAR_PITCH],
+                                                min_ratio_x10);
+
+            if (symbol < 0)
+            {
+                b_ok = false;
+            }
+            else if (0u == index)
+            {
+                first = symbol;
+            }
+            else if ((chars - 1u) == index)
+            {
+                /* Casts: both indices are 0..43, so they fit int32_t. */
+                b_ok = (((int32_t) STAR_INDEX) == first)
+                       && (((int32_t) STAR_INDEX) == symbol);
+            }
+            else if (found >= max_out)
+            {
+                b_ok = false;
+            }
+            else
+            {
+                /* Cast: symbol is 0..43. */
+                p_out[found] = (uint8_t) symbol;
+                found++;
+            }
         }
-        if (i > 0) {
-            if (n >= max) return 0;
-            widths[n++] = 1;       /* inter-character gap */
-        }
-        for (int b = 8; b >= 0; b--) {
-            if (n >= max) return 0;
-            widths[n++] = (PATTERNS[s] >> b) & 1u ? 3 : 1;
+
+        if (b_ok)
+        {
+            /* Cast: found <= max_out, a uint8_t. */
+            result = (int32_t) found;
         }
     }
-    return n;
+
+    return (result);
 }
+
+/*** end of file ***/

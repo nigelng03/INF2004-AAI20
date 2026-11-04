@@ -30,10 +30,14 @@ Buddy 5 demo metrics (A grade): 100 % obstacle detection, width error <= 10 %,
   T-junction stubs, and ramps/humps.
 - Barcode: **20 mm** gap from the line edge, about **141 mm** long (along the travel
   direction), so the barcode sensor must sit >= 29 mm from the line centre.
-- Symbology: **Code 39** (confirmed by decoding photos of the track sheets: the centre
-  sheet = `Z`, the right sheet = `Y`). **What each letter means is not known yet**:
-  ask the course. The mapping is in `subsystems/buddy3_line_barcode/barcode.c`
-  (`barcode_command_for`), currently only L/R/S/U/X.
+- Symbology: **Code 39**, confirmed by the course's `Barcode_Sample.pdf` (`*A*` and `*Z*`,
+  wide = 3.0 x narrow, a large and a half-size print) and by decoding photos of the track sheets. The two
+  sheets photographed on 2026-11-03 decode to `Y` and `A`; an earlier photo set was
+  read as `Z`/`Y`. Both measured sheets are host tests ("track sheets").
+- Format `*letter*`, letter **A-Z**: every letter must be read; only **A, B, C, D**
+  have turning functions (course brief). The write-up's example table is used (A = left,
+  B = right, C = straight, D = U-turn), set in `config/config.h` (`BARCODE_LETTER_*`);
+  every other letter (for example `Y`) is reported but does not steer.
 
 ## Change requirement: Minimum-Bit Data Representation
 - Every application field uses only the bits its valid range needs (C bit-fields or

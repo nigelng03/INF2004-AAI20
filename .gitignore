@@ -55,3 +55,6 @@ wifi_secrets.h
 build_host/
 __pycache__/
 *.pyc
+# Barcode/sensor logs saved by tools/console.py (capture / dump modes)
+capture_*.txt
+dump_*.txt

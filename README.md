@@ -84,6 +84,6 @@ cd INF2004-AAI20
 git submodule update --init    # FreeRTOS kernel (not --recursive)
 sh tools/build.sh              # needs the Raspberry Pi Pico VS Code extension (~/.pico-sdk)
 sh tools/build.sh flash        # car on USB
-sh tests/host/run_host_tests.sh  # PC unit tests (any gcc)
+sh tests/host/run_host_tests.sh  # PC unit tests (any gcc) + BARR-C scan
 ```
 Full setup, rules and the car's controls: **`CLAUDE.md`**. Design: `docs/`.

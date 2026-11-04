@@ -1,15 +1,29 @@
-/*
- * console.c - USB serial diagnostics (lowest priority, never touches actuators).
+/** @file console.c
+ *
+ * @brief USB serial diagnostics (lowest priority, never touches actuators;
+ * 't' only asks the controller, which owns the motors).
  *   s  status snapshot: every packed record, faults, calibration
  *   r  raw IR ADC values (12-bit)
+ *   w  save the calibrations to flash (tests the flash write)
+ *   b  the last barcode capture: thick bars found and the decode result
+ *   d  the last barcode capture's readings (tools/console.py dump)
+ *   t  barcode test drive: while IDLE the controller drives 35 cm
+ *      straight ahead (no line needed) and stops; any button stops it.
+ *      Without USB: press GP20 and GP21 together, then let go.
+ *   c  record the 3 IR sensors every 4 ms for 8 s and print the samples
+ *      (tools/console.py capture saves them to a file)
  *   h  help
  */
-#include "console.h"
+
+#include <inttypes.h>
 #include <stdio.h>
+#include "console.h"
 #include "FreeRTOS.h"
 #include "task.h"
 #include "pico/stdlib.h"
+#include "barcode.h"
 #include "code39.h"
+#include "config.h"
 #include "controller.h"
 #include "faults.h"
 #include "imu.h"
@@ -18,78 +32,369 @@
 #include "scanner.h"
 #include "storage.h"
 
-static const char *STATE_NAMES[] = {"IDLE", "CALIBRATING", "FOLLOW", "LOST", "AVOID", "STOPPED"};
-static const char *FAULT_NAMES[] = {"MOTOR_STALL", "ENCODER", "IMU", "NO_ECHO",
-                                    "WIFI_LOST", "MQTT_LOST", "LINE_LOST", "OFF_TRACK"};
+#define CONSOLE_POLL_MS     50u
+#define CONSOLE_STACK_WORDS 1024u
+#define HALF_DEGREES        2.0f
+#define SIXTEENTHS          16.0f
+#define DUMP_PER_LINE       16u
+#define TENTHS              10.0f
+#define TIME_BIN_MS         12.0f   /* barcode.c time fallback bin. */
+#define CAPTURE_SAMPLES     2000u   /* 2000 x 4 ms = 8 s. */
+#define CAPTURE_PERIOD_MS   4u
 
-static void print_status(void) {
-    controller_status_t cs = controller_get_status();
-    motion_status_t ms = motion_get_status();
-    line_status_t ls = line_get_status();
-    obstacle_status_t os = scanner_get_status();
-    imu_status_t is = imu_get_status();
-    fault_mask_t f = faults_get();
-    int32_t l, r;
-    float mpc, tw;
-    line_calib_t lc;
-    motion_get_counts(&l, &r);
-    motion_get_calibration(&mpc, &tw);
-    bool line_cal = line_get_calibration(&lc);
+static char const * const g_state_names[STATE_COUNT] =
+{
+    "IDLE", "CALIBRATING", "FOLLOW", "LOST", "AVOID", "STOPPED"
+};
+static char const * const g_fault_names[FAULT_BITS] =
+{
+    "MOTOR_STALL", "ENCODER", "IMU", "NO_ECHO",
+    "WIFI_LOST", "MQTT_LOST", "LINE_LOST", "OFF_TRACK"
+};
 
-    printf("STATUS state=%s stop_reason=%u pending_nav=%u last_barcode=%c last_hump=%umm\n",
-           cs.f.state < 6 ? STATE_NAMES[cs.f.state] : "?", cs.f.stop_reason, cs.f.pending_nav,
-           cs.f.last_barcode < CODE39_SYMBOLS ? code39_char((uint8_t)cs.f.last_barcode) : '-',
-           cs.f.last_hump_mm);
-    printf("  faults=0x%02x", f);
-    for (int i = 0; i < 8; i++) if (f & (1u << i)) printf(" %s", FAULT_NAMES[i]);
-    printf("\n  motion: L %d R %d mm/s, counts L %ld R %ld, stall %u/%u, mm/count %.4f track %.1f mm calibrated %u\n",
-           (int)ms.f.left_mm_s, (int)ms.f.right_mm_s, (long)l, (long)r,
-           ms.f.left_stall, ms.f.right_stall, (double)mpc, (double)tw, motion_is_calibrated());
-    printf("  line: edge %u center %u outer %u (0-15) error %d lost %u crossing %u off_track %u calibrated %u\n",
-           ls.f.edge, ls.f.center, ls.f.outer, (int)ls.f.error, ls.f.lost, ls.f.crossing,
-           ls.f.off_track, line_cal);
-    printf("  obstacle: %u cm%s blocked %u\n", os.f.distance_cm,
-           os.f.distance_cm == DISTANCE_NONE_CM ? " (none)" : "", os.f.blocked);
-    printf("  imu: available %u pitch %.1f deg yaw %d dps |a| %.2f g on_ramp %u\n",
-           is.f.available, (double)is.f.pitch_half_deg / 2.0, (int)is.f.yaw_rate_dps,
-           (double)is.f.accel_16th_g / 16.0, is.f.on_ramp);
-    stored_calibration_t sc;
-    bool stored = storage_load(&sc);
-    printf("  flash: %s", stored ? "calibration stored" : "nothing stored");
-    if (stored) printf(" (line calibrated %u, motion calibrated %u)", sc.line.calibrated, sc.motion_calibrated);
-    printf("  uptime %lu s\n", (unsigned long)(xTaskGetTickCount() / configTICK_RATE_HZ));
-    printf("  last motion calibration: %s\n", controller_calibration_report());
+static void console_print_status(void);
+static void console_save_now(void);
+static void console_print_barcode(void);
+static void console_dump_barcode(void);
+static void console_capture(void);
+static void console_task(void * p_arg);
+
+/* IR recording for 'c' (only the console task uses it). */
+static uint16_t g_capture[CAPTURE_SAMPLES][LINE_LOGIC_SENSORS];
+static uint16_t g_capture_ms[CAPTURE_SAMPLES];
+static int16_t  g_capture_counts[CAPTURE_SAMPLES];  /* Wheel counts moved. */
+static uint16_t g_bins[BARCODE_SCAN_MAX_BINS];      /* For 'b' and 'd'.    */
+
+/*!
+ * @brief Start the console task.
+ */
+void
+console_start_task (void)
+{
+    BaseType_t result = xTaskCreate(console_task, "console",
+                                    CONSOLE_STACK_WORDS, NULL, PRIO_CONSOLE,
+                                    NULL);
+
+    configASSERT(pdPASS == result);
 }
 
-/* Save the current calibrations to flash (test that flash writes work). */
-static void save_now(void) {
-    stored_calibration_t s;
-    line_get_calibration(&s.line);
-    motion_get_calibration(&s.mm_per_count, &s.track_width_mm);
-    s.motion_calibrated = motion_is_calibrated();
-    printf("flash save %s\n", storage_save(&s) ? "OK" : "FAILED");
-}
+/*!
+ * @brief Print one status snapshot of every packed record.
+ */
+static void
+console_print_status (void)
+{
+    packed_controller_status_t controller = controller_get_status();
+    packed_motion_status_t     motion     = motion_get_status();
+    packed_line_status_t       line       = line_get_status();
+    packed_obstacle_status_t   obstacle   = scanner_get_status();
+    packed_imu_status_t        imu        = imu_get_status();
+    packed_fault_mask_t        faults     = faults_get();
+    /* Bit-fields copied into uint32_t so they match the PRIu32 format. */
+    uint32_t                   state      = controller.f.state;
+    uint32_t                   reason     = controller.f.stop_reason;
+    uint32_t                   pending    = controller.f.pending_nav;
+    uint32_t                   barcode    = controller.f.last_barcode;
+    uint32_t                   hump_mm    = controller.f.last_hump_mm;
+    uint32_t                   stall_l    = motion.f.left_stall;
+    uint32_t                   stall_r    = motion.f.right_stall;
+    uint32_t                   edge       = line.f.edge;
+    uint32_t                   center     = line.f.center;
+    uint32_t                   outer      = line.f.outer;
+    uint32_t                   lost       = line.f.lost;
+    uint32_t                   crossing   = line.f.crossing;
+    uint32_t                   off_track  = line.f.off_track;
+    uint32_t                   distance   = obstacle.f.distance_cm;
+    uint32_t                   blocked    = obstacle.f.blocked;
+    uint32_t                   available  = imu.f.available;
+    uint32_t                   on_ramp    = imu.f.on_ramp;
+    float32_t                  pitch      = packed_sign_extend(
+        imu.f.pitch_half_deg, IMU_PITCH_BITS) / HALF_DEGREES;
+    float32_t                  accel      = imu.f.accel_16th_g / SIXTEENTHS;
+    char                       symbol     = '-';
+    storage_calibration_t      stored;
+    line_logic_calib_t         line_cal;
+    int32_t                    left;
+    int32_t                    right;
+    float32_t                  mm_per_count;
+    float32_t                  track_mm;
+    bool                       b_line_cal;
+    bool                       b_stored;
 
-static void console_task(void *arg) {
-    (void)arg;
-    for (;;) {
-        int c = getchar_timeout_us(0);
-        if (c == 's') {
-            print_status();
-        } else if (c == 'r') {
-            uint16_t raw[3];
-            line_read_raw(raw);
-            printf("RAW edge %u center %u outer %u\n", raw[0], raw[1], raw[2]);
-        } else if (c == 'w') {
-            save_now();
-        } else if (c == 'h') {
-            printf("console: s = status, r = raw IR values, w = save calibrations to flash\n");
+    motion_get_counts(&left, &right);
+    motion_get_calibration(&mm_per_count, &track_mm);
+    b_line_cal = line_get_calibration(&line_cal);
+
+    if (barcode < CODE39_SYMBOLS)
+    {
+        /* Cast: barcode is 0..43 here. */
+        symbol = code39_char((uint8_t) barcode);
+    }
+
+    printf("STATUS state=%s stop_reason=%" PRIu32 " pending_nav=%" PRIu32
+           " last_barcode=%c last_hump=%" PRIu32 "mm\n",
+           (state < STATE_COUNT) ? g_state_names[state] : "?", reason,
+           pending, symbol, hump_mm);
+    printf("  faults=0x%02x", faults);
+
+    for (uint32_t bit = 0u; bit < FAULT_BITS; bit++)
+    {
+        if (0u != (faults & (1u << bit)))
+        {
+            printf(" %s", g_fault_names[bit]);
         }
-        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    printf("\n  motion: L %" PRId32 " R %" PRId32 " mm/s, counts L %" PRId32
+           " R %" PRId32 ", stall %" PRIu32 "/%" PRIu32
+           ", mm/count %.4f track %.1f mm calibrated %u\n",
+           packed_sign_extend(motion.f.left_mm_s, SPEED_FIELD_BITS),
+           packed_sign_extend(motion.f.right_mm_s, SPEED_FIELD_BITS),
+           left, right, stall_l, stall_r, mm_per_count, track_mm,
+           motion_is_calibrated() ? 1u : 0u);
+    printf("  line: edge %" PRIu32 " center %" PRIu32 " outer %" PRIu32
+           " (0-15) error %" PRId32 " lost %" PRIu32 " crossing %" PRIu32
+           " off_track %" PRIu32 " calibrated %u\n",
+           edge, center, outer, line_status_error_raw(line), lost,
+           crossing, off_track, b_line_cal ? 1u : 0u);
+    printf("  obstacle: %" PRIu32 " cm%s blocked %" PRIu32 "\n", distance,
+           (DISTANCE_NONE_CM == distance) ? " (none)" : "", blocked);
+    printf("  imu: available %" PRIu32 " pitch %.1f deg yaw %" PRId32
+           " dps |a| %.2f g on_ramp %" PRIu32 "\n", available, pitch,
+           packed_sign_extend(imu.f.yaw_rate_dps, IMU_YAW_BITS), accel,
+           on_ramp);
+    b_stored = storage_load(&stored);
+    printf("  flash: %s", b_stored ? "calibration stored" : "nothing stored");
+
+    if (b_stored)
+    {
+        printf(" (line calibrated %u, motion calibrated %u)",
+               stored.line.calibrated ? 1u : 0u,
+               stored.motion_calibrated ? 1u : 0u);
+    }
+
+    printf("  uptime %" PRIu32 " s\n",
+           xTaskGetTickCount() / configTICK_RATE_HZ);
+    printf("  last motion calibration: %s\n",
+           controller_calibration_report());
+}
+
+/*!
+ * @brief Save the current calibrations to flash (tests that writes work).
+ */
+static void
+console_save_now (void)
+{
+    storage_calibration_t stored;
+
+    (void) line_get_calibration(&stored.line);
+    motion_get_calibration(&stored.mm_per_count, &stored.track_width_mm);
+    stored.motion_calibrated = motion_is_calibrated();
+    printf("flash save %s\n", storage_save(&stored) ? "OK" : "FAILED");
+}
+
+/*!
+ * @brief Print the last barcode capture: where the thick bars were and
+ * what was decoded.
+ */
+static void
+console_print_barcode (void)
+{
+    barcode_scan_result_t   scan;
+    packed_barcode_result_t result;
+    float32_t               mm_per_count;
+    float32_t               track_width_mm;
+    uint16_t                count = barcode_get_last(g_bins,
+                                                     BARCODE_SCAN_MAX_BINS,
+                                                     &scan, &result);
+    bool                    b_time;
+    float32_t               unit;
+
+    motion_get_calibration(&mm_per_count, &track_width_mm);
+    b_time = barcode_last_by_time();
+    unit   = b_time ? TIME_BIN_MS : mm_per_count;
+
+    if (0u == count)
+    {
+        printf("BARCODE nothing captured yet\n");
+    }
+    else
+    {
+        printf("BARCODE last capture: %" PRIu32 " %s, light %u dark %u, "
+               "dark peaks %u\n",
+               /* Cast: a whole number of mm or ms. */
+               (uint32_t) (count * unit),
+               b_time ? "ms (by time: the wheels did not turn)" : "mm",
+               scan.lo, scan.hi, scan.strong_peaks);
+        printf("  thick bars at %s:", b_time ? "ms" : "mm");
+
+        for (uint32_t index = 0u; index < scan.bar_count; index++)
+        {
+            /* Cast: a bin position in mm or ms, whole number. */
+            printf(" %" PRIu32, (uint32_t) (scan.bars[index] * unit));
+        }
+
+        printf("%s\n", (0u == scan.bar_count) ? " (did not find 6)" : "");
+    }
+
+    if (0u != result.f.valid)
+    {
+        /* Cast: c0 is a 6-bit field 0..43. */
+        char     letter  = code39_char((uint8_t) result.f.c0);
+        uint32_t command = result.f.command;
+
+        printf("  decoded '%c' (read %s), fit %u/100, narrow bar %" PRIu32
+               ".%" PRIu32 " %s\n"
+               "  -> nav %" PRIu32
+               " (0 none, 1 left, 2 right, 3 straight, 4 U-turn)\n",
+               letter, scan.b_reversed ? "from the end" : "from the start",
+               scan.fit_x100,
+               /* Casts: tenths of a bin to whole and tenth mm (or ms). */
+               (uint32_t) ((scan.narrow_x10 * unit) / TENTHS),
+               (uint32_t) (scan.narrow_x10 * unit) % 10u,
+               b_time ? "ms" : "mm", command);
+    }
+    else if (0u != count)
+    {
+        printf("  did not decode (\"py tools/console.py dump\" saves it)\n");
+    }
+    else
+    {
+        /* Nothing more to say. */
     }
 }
 
-void console_start_task(void) {
-    BaseType_t ok = xTaskCreate(console_task, "console", 1024, NULL, tskIDLE_PRIORITY + 1, NULL);
-    configASSERT(ok == pdPASS);
+/*!
+ * @brief Print the last barcode capture's readings (one per encoder count)
+ * for tools/console.py dump.
+ */
+static void
+console_dump_barcode (void)
+{
+    barcode_scan_result_t   scan;
+    packed_barcode_result_t result;
+    uint16_t                count = barcode_get_last(g_bins,
+                                                     BARCODE_SCAN_MAX_BINS,
+                                                     &scan, &result);
+
+    printf("DUMP %u readings, one per wheel count\n", count);
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        printf("%u%s", g_bins[index],
+               (0u == ((index + 1u) % DUMP_PER_LINE)) ? "\n" : " ");
+    }
+
+    printf("\nDUMP END\n");
 }
+
+/*!
+ * @brief Record the 3 IR sensors every CAPTURE_PERIOD_MS, then print them.
+ *
+ * Read-only: nothing moves. Recording first and printing afterwards keeps
+ * the sampling regular (USB printing would delay it).
+ */
+static void
+console_capture (void)
+{
+    TickType_t       wake  = xTaskGetTickCount();
+    TickType_t const start = wake;
+    int32_t          left;
+    int32_t          right;
+    int32_t          origin;
+
+    motion_get_counts(&left, &right);
+    origin = (left + right) / 2;
+
+    printf("CAPTURE recording %u samples every %u ms\n", CAPTURE_SAMPLES,
+           CAPTURE_PERIOD_MS);
+
+    for (uint32_t index = 0u; index < CAPTURE_SAMPLES; index++)
+    {
+        line_read_raw(g_capture[index]);
+        motion_get_counts(&left, &right);
+        /* Cast: a hand push moves far less than 32767 counts (10 m). */
+        g_capture_counts[index] = (int16_t) (((left + right) / 2) - origin);
+        /* Cast: 8 s of ticks (1 ms each) fits 16 bits. */
+        g_capture_ms[index] = (uint16_t) (xTaskGetTickCount() - start);
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(CAPTURE_PERIOD_MS));
+    }
+
+    printf("CAPTURE ms edge center outer counts\n");
+
+    for (uint32_t index = 0u; index < CAPTURE_SAMPLES; index++)
+    {
+        printf("%u %u %u %u %d\n", g_capture_ms[index], g_capture[index][0],
+               g_capture[index][1], g_capture[index][2],
+               g_capture_counts[index]);
+    }
+
+    printf("CAPTURE END\n");
+}
+
+/*!
+ * @brief The console task: poll USB for a command letter.
+ *
+ * @param[in] p_arg  Unused.
+ */
+static void
+console_task (void * p_arg)
+{
+    (void) p_arg;
+
+    for (;;)
+    {
+        int32_t key = getchar_timeout_us(0u);
+
+        if ('s' == key)
+        {
+            console_print_status();
+        }
+        else if ('r' == key)
+        {
+            uint16_t raw[LINE_LOGIC_SENSORS];
+
+            line_read_raw(raw);
+            printf("RAW edge %u center %u outer %u\n", raw[0], raw[1],
+                   raw[2]);
+        }
+        else if ('w' == key)
+        {
+            console_save_now();
+        }
+        else if ('b' == key)
+        {
+            console_print_barcode();
+        }
+        else if ('c' == key)
+        {
+            console_capture();
+        }
+        else if ('d' == key)
+        {
+            console_dump_barcode();
+        }
+        else if ('t' == key)
+        {
+            packed_controller_event_t event = { .raw = 0u };
+
+            event.f.type = EVT_TEST_DRIVE;
+            (void) controller_post_event(event);
+        }
+        else if ('h' == key)
+        {
+            printf("console: s = status, r = raw IR values, "
+                   "w = save calibrations to flash, b = last barcode, "
+                   "d = its readings, c = record the IR sensors for 8 s, "
+                   "t = barcode test drive (moves the car!)\n");
+        }
+        else
+        {
+            /* No key, or not a command. */
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(CONSOLE_POLL_MS));
+    }
+}
+
+/*** end of file ***/

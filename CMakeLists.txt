@@ -52,6 +52,7 @@ add_executable(robocar
     subsystems/buddy3_line_barcode/line.c
     subsystems/buddy3_line_barcode/line_logic.c
     subsystems/buddy3_line_barcode/barcode.c
+    subsystems/buddy3_line_barcode/barcode_scan.c
     subsystems/buddy3_line_barcode/code39.c
     subsystems/buddy4_imu_terrain/imu.c
     subsystems/buddy4_imu_terrain/hump.c
