@@ -184,9 +184,19 @@
 #define SCAN_STOP_DEG           45
 #define SCAN_STEP_DEG           15
 #define SCAN_FINE_STEP_DEG      5
+#define SCAN_FINE_SPLIT_CM      3       /* Fill in where neighbours differ */
+                                        /* by more (or echo / no echo).    */
 #define SCAN_RANGE_CM           100u
 #define OBSTACLE_DEPTH_TOL_CM   15u
-#define OBSTACLE_JUMP_CM        8u
+#define OBSTACLE_JUMP_CM        5u      /* Bottle 28 cm / box 35 cm beside */
+                                        /* it were merged at 8.            */
+#define OBSTACLE_PATH_DEG       15      /* The obstacle is within +-this.  */
+#define OBSTACLE_BEAM_HALF_DEG  0       /* MEASURED: a flat box reads its  */
+                                        /* width with 0 (a round bottle    */
+                                        /* reads about 2x: safe side).     */
+#define OBSTACLE_ZONE_CM        30u     /* Beside it up to this far beyond */
+                                        /* counts against the clearance.   */
+#define OBSTACLE_NEED_CM        26u     /* Margin 10 + car width 16.       */
 #define BYPASS_MARGIN_MM        100.0f
 #define CAR_HALF_WIDTH_MM       80.0f
 #define OBSTACLE_DEPTH_MM       200.0f

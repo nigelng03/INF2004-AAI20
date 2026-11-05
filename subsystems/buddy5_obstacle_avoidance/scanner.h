@@ -16,6 +16,7 @@
 
 #include <stdbool.h>
 #include "motion.h"
+#include "obstacle_profile.h"
 #include "packed.h"
 
 void                      scanner_init(void);
@@ -23,10 +24,12 @@ void                      scanner_start_task(void);
 packed_obstacle_status_t  scanner_get_status(void);
 uint16_t                  scanner_ping_cm(uint16_t max_cm);
 void                      scanner_point(int32_t degrees);
-packed_obstacle_profile_t scanner_scan(int16_t * p_left_extent_cm,
-                                       int16_t * p_right_extent_cm);
+packed_obstacle_profile_t scanner_scan(obstacle_profile_detail_t * p_detail);
+uint8_t                   scanner_last_scan(
+                              obstacle_profile_point_t * p_points,
+                              uint8_t max_count);
 bool scanner_bypass(packed_obstacle_profile_t const * p_profile,
-                    int16_t left_extent_cm, int16_t right_extent_cm,
+                    obstacle_profile_detail_t const * p_detail,
                     motion_abort_fn_t p_abort);
 
 #endif /* SCANNER_H */

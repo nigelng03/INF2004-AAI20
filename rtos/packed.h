@@ -239,20 +239,24 @@ _Static_assert(4u == sizeof(packed_obstacle_status_t),
 #define DISTANCE_NONE_CM 511u
 
 /* Obstacle profile from a servo scan. 28 bits used.
- * Width / distance 0..255 cm -> 8 bits. Edge angles -45..+45 deg in 5-deg
- * steps -> index 0..18 -> 5 bits. The chosen side (more clearance) -> 1 bit.
+ * Distance / width 0..127 cm (the scan reaches 100 cm) -> 7 bits. Edge
+ * angles -45..+45 deg in 5-deg steps -> index 0..18 -> 5 bits. The chosen
+ * side -> 1 bit; each side too narrow to pass -> 1 bit each. 28 bits: the
+ * whole profile fits an event payload.
  */
 typedef union
 {
     struct
     {
-        uint32_t distance_cm : 8;
-        uint32_t width_cm    : 8;
-        uint32_t left_edge   : 5;  /* (angle + 45) / 5. */
-        uint32_t right_edge  : 5;
-        uint32_t side_left   : 1;  /* 1 = bypass on the left. */
-        uint32_t valid       : 1;
-        uint32_t reserved    : 4;
+        uint32_t distance_cm   : 7;
+        uint32_t width_cm      : 7;
+        uint32_t left_edge     : 5;  /* (angle + 45) / 5. */
+        uint32_t right_edge    : 5;
+        uint32_t side_left     : 1;  /* 1 = bypass on the left. */
+        uint32_t valid         : 1;
+        uint32_t left_blocked  : 1;  /* Not enough room on the left.  */
+        uint32_t right_blocked : 1;  /* Not enough room on the right. */
+        uint32_t reserved      : 4;
     } f;
     uint32_t raw;
 } packed_obstacle_profile_t;
@@ -333,6 +337,9 @@ typedef enum
     EVT_REMOTE_CMD,      /* Payload = remote command (see frame.h).    */
     EVT_JUNCTION,        /* Payload = 0 (line task saw a junction).    */
     EVT_TEST_DRIVE,      /* Payload = 0 (console 't': barcode test).   */
+    EVT_OBSTACLE,        /* Payload = obstacle profile .raw (28 bits). */
+    EVT_SCAN_TEST,       /* Payload = 0 (console 'o': scan, no moving).*/
+    EVT_SERVO_TEST,      /* Payload = angle + 128 (console 'v': 8 bits).*/
     EVT_COUNT
 } packed_event_type_t;
 #define EVENT_TYPE_BITS 4u

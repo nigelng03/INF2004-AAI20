@@ -36,8 +36,6 @@
 #define SAMPLES_PER_ANGLE   3u
 #define ECHO_WAIT_MS        5u
 #define SAMPLE_GAP_MS       40u
-#define EDGE_STEP_DEG       5
-#define EDGE_OFFSET_DEG     45
 #define LINE_SEEN_LEVEL     7u        /* LINE_SEEN 0.45 of 15.          */
 #define CM_TO_MM            10.0f
 #define QUARTER_TURN_DEG    90.0f
@@ -50,6 +48,8 @@ static SemaphoreHandle_t     gh_us_mutex;
 static volatile bool         gb_scanning;
 static int32_t               g_servo_angle;  /* Controller task only.     */
 static uint8_t               g_no_rise_count;
+static obstacle_profile_point_t g_last_points[SCAN_POINTS_MAX]; /* Ctrl. */
+static uint8_t               g_last_count;   /* Controller task only.     */
 
 static uint16_t scanner_ping_locked(uint16_t max_cm);
 static void     scanner_echo_isr(uint gpio, uint32_t events);
@@ -173,20 +173,31 @@ scanner_point (int32_t degrees)
 }
 
 /*!
- * @brief Coarse sweep, then fine steps beyond each edge (blocks).
+ * @brief Coarse sweep, then fine steps wherever neighbouring coarse
+ * readings differ: an edge (echo / no echo) or a jump in distance (two
+ * objects side by side) (blocks).
  *
- * @param[out] p_left_extent_cm   Lateral offset of the left edge.
- * @param[out] p_right_extent_cm  Lateral offset of the right edge.
+ * @param[out] p_detail  Extents, clearances and echo edges.
  *
  * @return The obstacle profile.
  */
 packed_obstacle_profile_t
-scanner_scan (int16_t * p_left_extent_cm, int16_t * p_right_extent_cm)
+scanner_scan (obstacle_profile_detail_t * p_detail)
 {
+    static obstacle_profile_config_t const config =
+    {
+        .max_range_cm  = SCAN_RANGE_CM,
+        .depth_tol_cm  = OBSTACLE_DEPTH_TOL_CM,
+        .jump_cm       = OBSTACLE_JUMP_CM,
+        .path_deg      = OBSTACLE_PATH_DEG,
+        .beam_half_deg = OBSTACLE_BEAM_HALF_DEG,
+        .zone_cm       = OBSTACLE_ZONE_CM,
+        .need_cm       = OBSTACLE_NEED_CM
+    };
     obstacle_profile_point_t  points[SCAN_POINTS_MAX];
-    obstacle_profile_point_t  work[SCAN_POINTS_MAX];
-    packed_obstacle_profile_t coarse;
-    uint8_t                   count = 0u;
+    packed_obstacle_profile_t profile;
+    uint8_t                   count  = 0u;
+    uint8_t                   coarse;
 
     gb_scanning = true;
 
@@ -199,77 +210,86 @@ scanner_scan (int16_t * p_left_extent_cm, int16_t * p_right_extent_cm)
         count++;
     }
 
-    for (uint32_t index = 0u; index < count; index++)
+    coarse = count;
+
+    for (uint32_t index = 0u; (index + 1u) < coarse; index++)
     {
-        work[index] = points[index];
-    }
+        uint16_t const here   = points[index].distance_cm;
+        uint16_t const next   = points[index + 1u].distance_cm;
+        bool const     b_here = (here <= SCAN_RANGE_CM);
+        bool const     b_next = (next <= SCAN_RANGE_CM);
+        /* Cast: distances 0..511 fit int32_t. */
+        int32_t const  change = (int32_t) here - (int32_t) next;
+        bool const     b_fill = (b_here != b_next)
+                                || ((b_here) && (b_next)
+                                    && (scanner_abs(change)
+                                        > SCAN_FINE_SPLIT_CM));
 
-    coarse = obstacle_profile_build(work, count, SCAN_RANGE_CM,
-                                    OBSTACLE_DEPTH_TOL_CM, OBSTACLE_JUMP_CM,
-                                    NULL, NULL);
-
-    if (0u != coarse.f.valid)
-    {
-        /* Cast: a 5-bit edge index 0..18 fits int32_t. */
-        int32_t const left_deg  = (((int32_t) coarse.f.left_edge)
-                                   * EDGE_STEP_DEG) - EDGE_OFFSET_DEG;
-        /* Cast: a 5-bit edge index 0..18 fits int32_t. */
-        int32_t const right_deg = (((int32_t) coarse.f.right_edge)
-                                   * EDGE_STEP_DEG) - EDGE_OFFSET_DEG;
-        /* Fine steps outward beyond each coarse edge. */
-        int32_t const edges[]   = {left_deg, right_deg};
-        int32_t const outward[] = {1, -1};
-
-        for (uint32_t side = 0u; side < 2u; side++)
+        for (int32_t angle = points[index].angle_deg + SCAN_FINE_STEP_DEG;
+             (b_fill) && (angle < points[index + 1u].angle_deg)
+             && (count < SCAN_POINTS_MAX); angle += SCAN_FINE_STEP_DEG)
         {
-            for (int32_t step = 1; (step <= (SCAN_STEP_DEG
-                                             / SCAN_FINE_STEP_DEG))
-                 && (count < SCAN_POINTS_MAX); step++)
-            {
-                int32_t angle = edges[side]
-                                + (outward[side] * step * SCAN_FINE_STEP_DEG);
-                bool    b_new = (angle >= SCAN_START_DEG)
-                                && (angle <= SCAN_STOP_DEG)
-                                && (0 != (angle % SCAN_STEP_DEG));
-
-                if (b_new)
-                {
-                    /* Cast: angle is -45..45. */
-                    points[count].angle_deg   = (int8_t) angle;
-                    points[count].distance_cm = scanner_measure_at(angle);
-                    count++;
-                }
-            }
+            /* Cast: angle is -45..45. */
+            points[count].angle_deg   = (int8_t) angle;
+            points[count].distance_cm = scanner_measure_at(angle);
+            count++;
         }
     }
 
     scanner_point(0);
     gb_scanning = false;
+    profile     = obstacle_profile_build(points, count, &config, p_detail);
 
-    return (obstacle_profile_build(points, count, SCAN_RANGE_CM,
-                                   OBSTACLE_DEPTH_TOL_CM, OBSTACLE_JUMP_CM,
-                                   p_left_extent_cm, p_right_extent_cm));
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        g_last_points[index] = points[index];   /* Sorted by the build. */
+    }
+
+    g_last_count = count;
+
+    return (profile);
+}
+
+/*!
+ * @brief The readings of the last scan (controller task only).
+ *
+ * @param[out] p_points   Room for the readings, right (-) to left (+).
+ * @param[in]  max_count  Room in p_points.
+ *
+ * @return The number of readings copied.
+ */
+uint8_t
+scanner_last_scan (obstacle_profile_point_t * p_points, uint8_t max_count)
+{
+    uint8_t count = (g_last_count < max_count) ? g_last_count : max_count;
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        p_points[index] = g_last_points[index];
+    }
+
+    return (count);
 }
 
 /*!
  * @brief Drive around the obstacle on the profile's side and find the line
  * again (blocks).
  *
- * @param[in] p_profile        The obstacle profile.
- * @param[in] left_extent_cm   Lateral offset of the left edge.
- * @param[in] right_extent_cm  Lateral offset of the right edge.
- * @param[in] p_abort          Checked during every move; may be NULL.
+ * @param[in] p_profile  The obstacle profile.
+ * @param[in] p_detail   Its extents (sideways edge positions).
+ * @param[in] p_abort    Checked during every move; may be NULL.
  *
  * @return true if the car is back on the line.
  */
 bool
 scanner_bypass (packed_obstacle_profile_t const * p_profile,
-                int16_t left_extent_cm, int16_t right_extent_cm,
+                obstacle_profile_detail_t const * p_detail,
                 motion_abort_fn_t p_abort)
 {
     bool      b_left  = (0u != p_profile->f.side_left);
     float32_t side    = b_left ? 1.0f : -1.0f;
-    float32_t edge_cm = b_left ? left_extent_cm : -right_extent_cm;
+    float32_t edge_cm = b_left ? p_detail->left_extent_cm
+                               : -p_detail->right_extent_cm;
     float32_t offset  = ((edge_cm > 0.0f) ? (edge_cm * CM_TO_MM) : 0.0f)
                         + BYPASS_MARGIN_MM + CAR_HALF_WIDTH_MM;
     float32_t past    = (p_profile->f.distance_cm * CM_TO_MM)

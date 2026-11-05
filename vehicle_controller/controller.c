@@ -25,6 +25,9 @@
 #include "ui.h"
 
 #define EVENT_QUEUE_LENGTH     32u
+#define SERVO_TEST_MASK        0xFFu
+#define SERVO_TEST_OFFSET      128
+#define SCAN_REPORT_POINTS     32u
 #define CONTROLLER_STACK_WORDS 2048u
 #define REPORT_CHARS           160u
 #define POLL_MS                10u
@@ -81,6 +84,7 @@ typedef struct
     bool                   remote_stop;
     bool                   remote_start;
     bool                   test_drive;       /* Console 't' asked for it.  */
+    bool                   scan_test;        /* Console 'o' asked for it.  */
     float32_t              crossing_from;
     float32_t              crossing_clear_from;
     bool                   crossing_clearing;
@@ -123,6 +127,13 @@ static void        controller_spin_step(float32_t mm_per_count,
 static void        controller_calibrate_motion(void);
 static void        controller_motor_check(void);
 static void        controller_test_drive(void);
+static void        controller_print_clearance(char const * p_name,
+                                              int16_t clear_cm,
+                                              bool b_blocked, bool b_unseen);
+static void        controller_report_scan(packed_obstacle_profile_t profile,
+                                          obstacle_profile_detail_t const *
+                                          p_detail);
+static void        controller_scan_test(void);
 static void        controller_wait_released(void);
 static void        controller_start(void);
 static void        controller_handle_junction(void);
@@ -868,6 +879,108 @@ controller_test_drive (void)
 }
 
 /*!
+ * @brief Print one side's clearance ("open" or the gap in cm).
+ *
+ * @param[in] p_name      "left" or "right".
+ * @param[in] clear_cm    The gap, or OBSTACLE_OPEN_CM.
+ * @param[in] b_blocked   true if too narrow to pass.
+ * @param[in] b_unseen    true if the obstacle reaches that end of the scan.
+ */
+static void
+controller_print_clearance (char const * p_name, int16_t clear_cm,
+                            bool b_blocked, bool b_unseen)
+{
+    if (b_unseen)
+    {
+        printf(" %s: goes past the end of the scan (BLOCKED)", p_name);
+    }
+    else if (OBSTACLE_OPEN_CM == clear_cm)
+    {
+        printf(" %s open", p_name);
+    }
+    else
+    {
+        printf(" %s %d cm%s", p_name, clear_cm, b_blocked ? " (BLOCKED)" : "");
+    }
+}
+
+/*!
+ * @brief Print a scan and its profile, and publish the profile (MQTT
+ * event EVT_OBSTACLE).
+ *
+ * @param[in] profile   The profile.
+ * @param[in] p_detail  Its extents and clearances.
+ */
+static void
+controller_report_scan (packed_obstacle_profile_t profile,
+                        obstacle_profile_detail_t const * p_detail)
+{
+    obstacle_profile_point_t  points[SCAN_REPORT_POINTS];
+    packed_controller_event_t event = { .raw = 0u };
+    uint8_t                   count = scanner_last_scan(points,
+                                                        SCAN_REPORT_POINTS);
+    /* Bit-fields copied into uint32_t so they match the PRIu32 format. */
+    uint32_t                  distance = profile.f.distance_cm;
+    uint32_t                  width    = profile.f.width_cm;
+    bool                      b_left   = (0u != profile.f.left_blocked);
+    bool                      b_right  = (0u != profile.f.right_blocked);
+
+    printf("SCAN angle(deg, + = left):distance(cm, 511 = no echo)\n ");
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        int32_t  angle    = points[index].angle_deg;
+        uint32_t range_cm = points[index].distance_cm;
+
+        printf(" %" PRId32 ":%" PRIu32, angle, range_cm);
+    }
+
+    if (0u == profile.f.valid)
+    {
+        printf("\nOBSTACLE none in the car's path (+-%d deg)\n",
+               OBSTACLE_PATH_DEG);
+    }
+    else
+    {
+        printf("\nOBSTACLE closest %" PRIu32 " cm, width %" PRIu32
+               " cm (edges %d cm right .. %d cm left of centre)\n"
+               "  clearance:", distance, width, p_detail->right_extent_cm,
+               p_detail->left_extent_cm);
+        controller_print_clearance("left", p_detail->left_clear_cm, b_left,
+                                   p_detail->b_left_unseen);
+        printf(",");
+        controller_print_clearance("right", p_detail->right_clear_cm, b_right,
+                                   p_detail->b_right_unseen);
+        printf(" -> %s\n", (b_left && b_right) ? "NO ROOM: stop"
+               : ((0u != profile.f.side_left) ? "bypass on the LEFT"
+                                              : "bypass on the RIGHT"));
+    }
+
+    event.f.type    = EVT_OBSTACLE;
+    event.f.payload = profile.raw & EVENT_PAYLOAD_MASK;
+    telemetry_forward_event(event);
+}
+
+/*!
+ * @brief Scan test (console 'o', IDLE): scan and report, no driving.
+ */
+static void
+controller_scan_test (void)
+{
+    obstacle_profile_detail_t detail;
+    packed_obstacle_profile_t profile;
+
+    ui_show(UI_PURPLE);
+    printf("SCAN TEST: scanning %d..%d deg (no driving)\n", SCAN_START_DEG,
+           SCAN_STOP_DEG);
+    profile = scanner_scan(&detail);
+    controller_report_scan(profile, &detail);
+    ui_show(UI_OFF);
+    ui_beep(1u, 300u, (0u != profile.f.valid) ? 3000u : 700u);
+    printf("SCAN END\n");
+}
+
+/*!
  * @brief Wait until no button is pressed, then let the button logic see
  * the release, so it is not taken as a tap or hold afterwards.
  */
@@ -1107,6 +1220,33 @@ controller_handle_event (packed_controller_event_t event)
             controller_handle_remote(event);
         break;
 
+        case EVT_SERVO_TEST:
+            if (STATE_IDLE == g_ctrl.state)
+            {
+                /* Cast: the payload is an 8-bit angle + 128 (0..255). */
+                int32_t angle = (int32_t) (event.f.payload & SERVO_TEST_MASK)
+                                - SERVO_TEST_OFFSET;
+
+                scanner_point(angle);
+                printf("SERVO at %" PRId32 " deg (+ = left; the scan uses "
+                       "%d..%d)\nSERVO END\n", angle, SCAN_START_DEG,
+                       SCAN_STOP_DEG);
+            }
+            else
+            {
+                printf("SERVO TEST ignored: only while IDLE\nSERVO END\n");
+            }
+        break;
+
+        case EVT_SCAN_TEST:
+            g_ctrl.scan_test = (STATE_IDLE == g_ctrl.state);
+
+            if (!g_ctrl.scan_test)
+            {
+                printf("SCAN TEST ignored: only while IDLE\nSCAN END\n");
+            }
+        break;
+
         case EVT_TEST_DRIVE:
             g_ctrl.test_drive = (STATE_IDLE == g_ctrl.state);
             printf("TEST DRIVE %s\n", g_ctrl.test_drive
@@ -1159,6 +1299,11 @@ controller_state_idle (ui_press_t go_press, ui_press_t cal_press)
     {
         g_ctrl.test_drive = false;
         controller_test_drive();
+    }
+    else if (g_ctrl.scan_test)
+    {
+        g_ctrl.scan_test = false;
+        controller_scan_test();
     }
     else if ((UI_PRESS_SHORT == go_press) || (g_ctrl.remote_start))
     {
@@ -1452,22 +1597,23 @@ controller_state_lost (void)
 static void
 controller_state_avoid (void)
 {
-    int16_t                   left_extent  = 0;
-    int16_t                   right_extent = 0;
+    obstacle_profile_detail_t detail;
     packed_obstacle_profile_t profile;
 
     ui_show(UI_PURPLE);
-    profile = scanner_scan(&left_extent, &right_extent);
-    printf("OBSTACLE profile valid %u dist %u cm width %u cm side %s\n",
-           (0u != profile.f.valid) ? 1u : 0u, profile.f.distance_cm,
-           profile.f.width_cm, (0u != profile.f.side_left) ? "left" : "right");
+    profile = scanner_scan(&detail);
+    controller_report_scan(profile, &detail);
 
     if (0u == profile.f.valid)
     {
-        controller_set_state(STATE_FOLLOW, STOP_NONE);
+        controller_set_state(STATE_FOLLOW, STOP_NONE);   /* Gone: continue. */
     }
-    else if (scanner_bypass(&profile, left_extent, right_extent,
-                            controller_abort_requested))
+    else if ((0u != profile.f.left_blocked)
+             && (0u != profile.f.right_blocked))
+    {
+        controller_stop(STOP_BYPASS_FAILED);             /* No room. */
+    }
+    else if (scanner_bypass(&profile, &detail, controller_abort_requested))
     {
         controller_end_crossing();
         controller_set_state(STATE_FOLLOW, STOP_NONE);

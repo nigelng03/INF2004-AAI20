@@ -12,7 +12,7 @@ All application data uses the **minimum number of bits** for its valid range
 | `packed_line_status_t` | line task | 31 | edge 4, center 4, outer 4 (blackness 0..15), error 5 (-15..15, + = line LEFT), lost 1, last_side 1, crossing 1, junction 1, off_track 1, calibrated 1, seq 8 |
 | `packed_barcode_result_t` | barcode task (in EVT_BARCODE) | 24 | c0/c1/c2 6 each (Code 39 index 0..43), length 2, command 3, valid 1 |
 | `packed_obstacle_status_t` | scanner task | 18 | distance_cm 9 (511 = none), blocked 1, seq 8 |
-| `packed_obstacle_profile_t` | scan result | 28 | distance 8, width 8 (cm), left/right edge 5 each (-45..45 deg in 5 deg), side_left 1, valid 1 |
+| `packed_obstacle_profile_t` | controller (scan), also MQTT event OBSTACLE | 28 | distance 7 (cm), width 7 (cm), left_edge 5, right_edge 5 (5-deg steps), side_left 1, valid 1, left_blocked 1, right_blocked 1 |
 | `packed_hump_result_t` | imu task (in EVT_HUMP) | 24 | peak_mm 8, length (4 mm units) 8, max_tilt 6 (deg), valid 1, one_wheel 1 (side ramp, from the roll) |
 | `packed_imu_status_t` | imu task | 27 | pitch 8 (0.5 deg), yaw_rate 10 (deg/s), accel 7 (1/16 g), available 1, on_ramp 1 (pitched, or one wheel lifted) |
 | `packed_imu_tilt_t` | imu task | 29 | pitch 10 (0.1 deg), roll 10 (0.1 deg), one-wheel lift 9 (0.1 mm) |
@@ -26,7 +26,7 @@ bit-fields): write them with `packed_to_field()` and read them with
 `packed_sign_extend()` (both in `rtos/packed.h`).
 
 Enums sized to their count: vehicle state 3 bits (6 states), nav command 3 (6),
-stop reason 3 (8), motion mode 2 (3), event type 4 (6).
+stop reason 3 (8), motion mode 2 (3), event type 4 (10: NONE, BARCODE, HUMP, COLLISION, REMOTE_CMD, JUNCTION, TEST_DRIVE, OBSTACLE, SCAN_TEST, SERVO_TEST).
 
 ## Sharing rules (why there are no race conditions)
 1. **One writer per record**: it builds the value locally and publishes it with a
@@ -49,7 +49,7 @@ Topic base `robocar/robocar-01/`.
 |---|---|---|---|
 | `t` | car -> PC, every 500 ms + on state change | 14 | version 3, seq 8, state 3, stop_reason 3, pending_nav 3, faults 8, speed_left 11, speed_right 11, distance_cm 16, line_error 5, line_lost 1, crossing 1, off_track 1, obstacle_cm 9, pitch (0.5 deg) 8, barcode symbol 6 (63 = none), highest hump peak this run mm 8, 7 spare |
 | `hb` | car -> PC, every 2 s | 4 | version 3, uptime_s 21, rssi 8 |
-| `e` | car -> PC | 4 | event type 4 + payload 28 |
+| `e` | car -> PC | 4 | event type 4 + payload 28 (BARCODE: barcode result, HUMP: hump result, OBSTACLE: obstacle profile) |
 | `s` | car -> PC, retained | 1 | 1 = online, 0 = offline (last will) |
 | `c` | PC -> car | 1 | command 3 + argument 5: 1 START, 2 STOP, 3 SPEED (arg x 16 mm/s), 4 NAV (arg = nav command) |
 

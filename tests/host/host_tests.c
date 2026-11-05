@@ -85,6 +85,8 @@ static uint8_t host_box_scan(obstacle_profile_point_t * p_points,
                              float32_t distance, float32_t half_width,
                              bool b_wall_left);
 static void    host_test_obstacle(void);
+static uint8_t host_load_scan(obstacle_profile_point_t * p_points,
+                              int16_t const * p_pairs, uint8_t count);
 static void    host_test_motion_calc(void);
 static void    host_test_line(void);
 static void    host_test_frames(void);
@@ -1215,33 +1217,160 @@ host_box_scan (obstacle_profile_point_t * p_points, float32_t distance,
 }
 
 /*!
- * @brief Obstacle profile: width, distance, wall not merged, empty scan.
+ * @brief Load a recorded scan (pairs of angle, cm) into points.
+ *
+ * @param[out] p_points  The scan.
+ * @param[in]  p_pairs   angle, distance, angle, distance, ...
+ * @param[in]  count     Number of readings.
+ *
+ * @return count.
+ */
+static uint8_t
+host_load_scan (obstacle_profile_point_t * p_points, int16_t const * p_pairs,
+                uint8_t count)
+{
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        /* Casts: recorded angles are -45..45 and distances 0..511. */
+        p_points[index].angle_deg   = (int8_t) p_pairs[2u * index];
+        p_points[index].distance_cm = (uint16_t) p_pairs[(2u * index) + 1u];
+    }
+
+    return (count);
+}
+
+/*!
+ * @brief Obstacle profile: width, distance, wall not merged, empty scan,
+ * and three scans recorded on the car (2026-11-05).
  */
 static void
 host_test_obstacle (void)
 {
+    /* Geometry only (no beam spread), as the first version was tested. */
+    static obstacle_profile_config_t const ideal =
+    {
+        .max_range_cm = 100u, .depth_tol_cm = 15u, .jump_cm = 8u,
+        .path_deg = 15, .beam_half_deg = 0, .zone_cm = 30u, .need_cm = 26u
+    };
+    /* As on the car (config.h). */
+    static obstacle_profile_config_t const car =
+    {
+        .max_range_cm = 100u, .depth_tol_cm = 15u, .jump_cm = 5u,
+        .path_deg = 15, .beam_half_deg = 0, .zone_cm = 30u, .need_cm = 26u
+    };
+    /* The bottle at ~28 cm and the box standing 10-15 cm to its right
+     * (laptop behind the car).
+     */
+    static int16_t const box_right[] =
+    {
+        -45, 30, -30, 35, -15, 28, 0, 29, 5, 29, 10, 511, 15, 511, 30, 511,
+        45, 511
+    };
+    /* On the car with the new firmware: box 10-15 cm to the right of the
+     * bottle, level with it (one wall of echoes: too narrow a gap for the
+     * car anyway), and box to the left (a 45 cm reading shows the gap).
+     */
+    static int16_t const box_right2[] =
+    {
+        -45, 24, -30, 25, -15, 23, 0, 23, 5, 23, 10, 511, 15, 511, 30, 511,
+        45, 511
+    };
+    static int16_t const box_left[] =
+    {
+        -45, 97, -30, 98, -25, 26, -20, 23, -15, 22, 0, 22, 5, 23, 10, 45,
+        15, 29, 20, 27, 25, 25, 30, 25, 45, 27
+    };
+    /* The ~8 cm bottle at ~25 cm (2nd scan). */
+    static int16_t const bottle2[] =
+    {
+        -45, 86, -30, 511, -25, 29, -20, 27, -15, 25, 0, 27, 5, 28, 10, 90,
+        15, 89, 30, 31, 45, 29
+    };
+    /* The ~28 cm flat box at ~33 cm. */
+    static int16_t const box[] =
+    {
+        -45, 85, -40, 72, -35, 68, -30, 34, -15, 33, 0, 33, 5, 33, 10, 34,
+        15, 43, 30, 76, 45, 30
+    };
+    /* Obstacle ahead at 23-31 cm, the car's own wires at 12-14 cm left. */
+    static int16_t const wires[] =
+    {
+        -45, 511, -30, 511, -15, 23, 0, 23, 15, 25, 20, 28, 25, 31, 30, 14,
+        35, 511, 40, 12, 45, 511
+    };
+    /* The bottle at about 23 cm, merged with something on the left at
+     * +30 deg; a wall 80+ cm to the right.
+     */
+    static int16_t const bottle[] =
+    {
+        -45, 100, -30, 83, -25, 82, -20, 83, -15, 25, 0, 23, 15, 24, 30, 26,
+        35, 511, 40, 511, 45, 511
+    };
     obstacle_profile_point_t  points[SCAN_POINTS];
+    obstacle_profile_detail_t detail;
     packed_obstacle_profile_t profile;
     uint8_t                   count = host_box_scan(points, 30.0f, 10.0f,
                                                     false);
 
-    profile = obstacle_profile_build(points, count, 100u, 15u, 8u, NULL,
-                                     NULL);
+    profile = obstacle_profile_build(points, count, &ideal, &detail);
     CHECK((0u != profile.f.valid) && (30u == profile.f.distance_cm));
     CHECK((profile.f.width_cm >= 15u) && (profile.f.width_cm <= 20u));
+    CHECK((0u == profile.f.left_blocked) && (0u == profile.f.right_blocked));
     count   = host_box_scan(points, 30.0f, 10.0f, true);
-    profile = obstacle_profile_build(points, count, 100u, 15u, 8u, NULL,
-                                     NULL);
+    profile = obstacle_profile_build(points, count, &ideal, &detail);
     CHECK((0u != profile.f.valid) && (0u == profile.f.side_left)
           && (profile.f.width_cm <= 20u));            /* Wall not merged. */
+    CHECK((0u != profile.f.left_blocked) && (0u == profile.f.right_blocked));
 
     for (uint32_t index = 0u; index < count; index++)
     {
         points[index].distance_cm = DISTANCE_NONE_CM;
     }
 
-    CHECK(0u == obstacle_profile_build(points, count, 100u, 15u, 8u, NULL,
-                                       NULL).f.valid);
+    CHECK(0u == obstacle_profile_build(points, count, &ideal,
+                                       &detail).f.valid);
+
+    /* Wires on the left: the obstacle is the thing ahead, go RIGHT. */
+    count   = host_load_scan(points, wires, 11u);
+    profile = obstacle_profile_build(points, count, &car, &detail);
+    CHECK((0u != profile.f.valid) && (23u == profile.f.distance_cm));
+    CHECK((0u != profile.f.left_blocked) && (0u == profile.f.side_left));
+
+    /* The bottle: found, both sides free (the wall is far beyond it). */
+    count   = host_load_scan(points, bottle, 11u);
+    profile = obstacle_profile_build(points, count, &car, &detail);
+    CHECK((0u != profile.f.valid) && (23u == profile.f.distance_cm));
+    CHECK((0u == profile.f.left_blocked) && (0u == profile.f.right_blocked));
+
+    /* The box reads about its real width (~28 cm); the round bottle reads
+     * wider than its ~8 cm (never narrower: the bypass errs wide).
+     */
+    count   = host_load_scan(points, box, 11u);
+    profile = obstacle_profile_build(points, count, &car, &detail);
+    CHECK((0u != profile.f.valid) && (33u == profile.f.distance_cm));
+    CHECK((profile.f.width_cm >= 23u) && (profile.f.width_cm <= 31u));
+    count   = host_load_scan(points, bottle2, 11u);
+    profile = obstacle_profile_build(points, count, &car, &detail);
+    CHECK((0u != profile.f.valid) && (25u == profile.f.distance_cm));
+    CHECK((profile.f.width_cm >= 8u) && (profile.f.width_cm <= 22u));
+
+    /* Box beside the bottle on the right: not merged into it, right side
+     * blocked, go LEFT.
+     */
+    count   = host_load_scan(points, box_right, 9u);
+    profile = obstacle_profile_build(points, count, &car, &detail);
+    CHECK((0u != profile.f.valid) && (28u == profile.f.distance_cm));
+    CHECK((profile.f.width_cm <= 22u) && (0u != profile.f.right_blocked));
+    CHECK((0u == profile.f.left_blocked) && (0u != profile.f.side_left));
+    count   = host_load_scan(points, box_right2, 9u);
+    profile = obstacle_profile_build(points, count, &car, &detail);
+    CHECK((0u != profile.f.valid) && (0u != profile.f.side_left));
+    CHECK((0u != profile.f.right_blocked) && (detail.b_right_unseen));
+    CHECK((0u == profile.f.left_blocked) && (!detail.b_left_unseen));
+    count   = host_load_scan(points, box_left, 13u);
+    profile = obstacle_profile_build(points, count, &car, &detail);
+    CHECK((0u != profile.f.left_blocked) && (0u == profile.f.right_blocked));
+    CHECK(0u == profile.f.side_left);
 }
 
 /*!

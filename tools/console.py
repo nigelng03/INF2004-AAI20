@@ -19,6 +19,12 @@
                                    and saved to imu_<time>.txt. Roll one wheel
                                    over the ramp while it records.
   python tools/console.py imu 8    the same for 8 s (up to 15)
+  python tools/console.py scan     obstacle scan test: the car (IDLE) sweeps
+                                   the ultrasonic -45..+45 deg and prints each
+                                   reading and the profile (no driving)
+  python tools/console.py servo 30 turn the ultrasonic to 30 deg LEFT (servo
+                                   -30 = right, servo 0 = straight); slow,
+                                   limited to +-45, car must be IDLE
   python tools/console.py imulog   save the tilt the car recorded during its
                                    last test drive (GP20 + GP21, no USB
                                    needed during the drive) to imu_<time>.txt
@@ -145,6 +151,23 @@ def imu_log(s):
     imu_save(rows, other)
 
 
+def scan(s):
+    """Obstacle scan test: the car sweeps the ultrasonic, no driving."""
+    print("Scanning -45..+45 deg (about 10 s) - keep the obstacle still",
+          flush=True)
+    s.reset_input_buffer()
+    s.write(b"o")
+    text = ""
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        chunk = s.read(4096).decode(errors="replace")
+        if chunk:
+            print(chunk, end="", flush=True)
+        text += chunk
+        if "SCAN END" in text:
+            break
+
+
 def dump(s):
     """Save the last barcode capture's readings to a text file."""
     s.reset_input_buffer()
@@ -200,6 +223,20 @@ def main(cmds):
                     seconds = int(cmds[i + 1])
                     skip = True
                 imu_capture(s, seconds)
+                continue
+            if c == "servo":
+                angle = cmds[i + 1] if i + 1 < len(cmds) else "0"
+                skip = i + 1 < len(cmds)
+                s.reset_input_buffer()
+                s.write(f"v{int(angle)}\n".encode())
+                text = ""
+                deadline = time.time() + 10
+                while time.time() < deadline and "SERVO END" not in text:
+                    text += s.read(4096).decode(errors="replace")
+                print(text.replace("SERVO END", "").strip())
+                continue
+            if c == "scan":
+                scan(s)
                 continue
             if c == "imulog":
                 imu_log(s)

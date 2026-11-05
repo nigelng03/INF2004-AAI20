@@ -1,5 +1,77 @@
 # Logbook
 
+## 2026-11-05 — Box beside the bottle, on the car
+
+New firmware on the car. Bottle alone: 22 cm, both sides open, LEFT (smaller move).
+Box 10-15 cm to the LEFT of the bottle: a 45 cm reading at +10 deg shows the gap, the
+box is a separate object, left BLOCKED (5 cm), RIGHT. Box to the RIGHT, level with the
+bottle: one continuous wall of echoes (the wide beam fills a 10-15 cm gap at 23 cm),
+so bottle + box are one 20 cm obstacle and the car goes LEFT. Right answer: a gap
+under 26 cm is too narrow for the car anyway. All three are host tests. That scan
+still said "right open" although the box ran to the end of the sweep (-45 deg):
+nothing was known beyond it. Now an obstacle that reaches an end of the scan makes
+that side BLOCKED ("goes past the end of the scan"). 142 checks.
+
+## 2026-11-05 — Box beside the bottle
+
+The "+45 deg object" was the laptop (left side BLOCKED was right), and the "blocked"
+right side in one scan was the box lid lying flat (below the beam). With the laptop
+behind the car: bottle alone -> both sides open; bottle (28 cm) with the box standing
+10-15 cm to its right (35 cm at -30, 30 cm at -45) -> merged into one 25 cm obstacle,
+because neighbours up to 8 cm apart counted as the same object. The side was still
+LEFT, but by luck. Now: neighbours more than 5 cm apart are different objects, and the
+scan adds 5-deg steps between any two 15-deg readings that differ by more than 3 cm
+or where one sees something and the other not (not just beyond the outer edges).
+Replayed: right side blocked (7 cm gap), LEFT. 137 checks.
+
+## 2026-11-05 — Obstacle widths: box vs bottle
+
+Widths from photos with an EZ-Link card (8.56 cm) as scale: bottle ~8 cm (10 cm at the
+top), box ~28 cm. Scans: the box at 33 cm echoed -30..+10 deg (with the edges half-way
+to the next angle out: 26 cm, right); the bottle at 25 cm echoed -25..+5 deg (17 cm:
+a round surface echoes over a wider angle). One beam correction cannot fit both, and
+the 18 deg one (fitted to a bottle merged with something at +30 deg) shrank the box,
+so: edges half-way to the next angle, no beam correction (round things read wide,
+which only widens the bypass). Both sides free -> the side needing the smaller
+sideways move (write-up: minimise deviation). Something at ~30 cm, +45 deg (20 cm
+ahead, 20 cm left) is in every scan: to identify. A scan with the right side "fully
+blocked" showed no echoes there (flat surfaces at an angle reflect the sound away):
+to check with a photo. 134 checks.
+
+## 2026-11-05 — Scan test on the car
+
+First scan: obstacle ahead at 23-31 cm (-15..+25 deg), plus 12-14 cm at +30/+40 deg,
+probably the car's own wire loop on the left of the sensor. The profile took that
+12 cm point as "the obstacle" (nearest anywhere), width 0, and chose LEFT: the
+nearest-anywhere rule is wrong, to be changed to the object in the car's path. Second
+scan: the sensor swung into the bottom of the Pico board above it and came off. Added
+`console.py servo <deg>` (console `v`) to find how far it can turn each way. Then
+more headroom above the sensor and tidier wires: a clear scan shows only a wall ~83 cm
+to the right (the 12-14 cm readings are gone), and a 3-5 cm water bottle at ~23 cm
+echoed from -15 to +30 deg (the beam is wide), which the old code called 19 cm wide.
+New profile: the obstacle is the nearest echo within +-15 deg of straight ahead;
+each edge is moved in by 18 deg of beam spread (the bottle now reads 4 cm); the
+clearance on each side is the sideways gap to the nearest other echo no more than
+30 cm beyond the obstacle; a side under 26 cm (10 cm margin + 16 cm car) is
+blocked; the bypass goes to the free or wider side, and the car stops if both are
+blocked. The profile is now 7-bit distance/width + 2 blocked bits (28 bits, still one
+event). All three scans are host tests (131 checks).
+
+## 2026-11-05 — Obstacle avoidance: what exists, scan test
+
+Write-up (Buddy 5): coarse scan, fine scan around the obstacle, profile (location,
+width, closest point, left/right clearance), plan (stop / continue / turn left / turn
+right / reverse and reattempt), then find and follow the original line again. The
+firmware already does detect (20 cm ahead, 3 pings), stop, coarse scan -45..+45 every
+15 deg, 5-deg fine steps beyond each edge, profile (closest, width, edges, side with
+more clearance), bypass (90 deg out, sideways past the edge + 10 cm + half the car,
+90 deg back, past the obstacle, 90 deg in, drive until a line sensor sees the line,
+turn onto it). Bypass only runs once the motion self-calibration has passed (the
+turns need the track width); until then the car just waits. Not done: "reverse and
+reattempt". New: console `o` / `console.py scan` scans in IDLE without driving and
+prints every reading and the profile; every profile (test or real) is published as
+an MQTT `OBSTACLE` event (28 bits). Not yet tried on the car.
+
 ## 2026-11-04 — Side ramp read while driving
 
 Test drive (GP20 + GP21, 100 mm/s, 1114 counts = 354 mm, no USB), right wheel over

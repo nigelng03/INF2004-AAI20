@@ -13,7 +13,8 @@ STATES = ["IDLE", "CALIBRATING", "FOLLOW", "LOST", "AVOID", "STOPPED"]
 STOPS = ["NONE", "USER", "LINE_LOST", "OFF_TRACK", "STALL", "COLLISION", "BARCODE", "BYPASS_FAILED"]
 NAVS = ["NONE", "LEFT", "RIGHT", "STRAIGHT", "UTURN", "STOP"]
 FAULTS = ["MOTOR_STALL", "ENCODER", "IMU", "NO_ECHO", "WIFI_LOST", "MQTT_LOST", "LINE_LOST", "OFF_TRACK"]
-EVENTS = ["NONE", "BARCODE", "HUMP", "COLLISION", "REMOTE_CMD", "JUNCTION"]
+EVENTS = ["NONE", "BARCODE", "HUMP", "COLLISION", "REMOTE_CMD", "JUNCTION",
+          "TEST_DRIVE", "OBSTACLE", "SCAN_TEST", "SERVO_TEST"]
 CODE39 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. *$/+%"
 COMMANDS = {"START": 1, "STOP": 2, "SPEED": 3, "NAV": 4}
 
@@ -77,6 +78,15 @@ def event(data):
         e.update(peak_mm=payload & 0xFF, length_mm=((payload >> 8) & 0xFF) * 4,
                  max_tilt_deg=(payload >> 16) & 0x3F,
                  one_wheel=bool((payload >> 23) & 1))
+    elif kind == 7:                                 # obstacle_profile_t
+        left_blocked, right_blocked = (payload >> 26) & 1, (payload >> 27) & 1
+        e.update(valid=bool((payload >> 25) & 1), closest_cm=payload & 0x7F,
+                 width_cm=(payload >> 7) & 0x7F,
+                 left_edge_deg=((payload >> 14) & 0x1F) * 5 - 45,
+                 right_edge_deg=((payload >> 19) & 0x1F) * 5 - 45,
+                 left_blocked=bool(left_blocked), right_blocked=bool(right_blocked),
+                 bypass_side="NONE (no room)" if left_blocked and right_blocked
+                 else ("LEFT" if (payload >> 24) & 1 else "RIGHT"))
     return e
 
 

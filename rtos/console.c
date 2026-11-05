@@ -10,6 +10,12 @@
  *   t  barcode test drive: while IDLE the controller drives 35 cm
  *      straight ahead (no line needed) and stops; any button stops it.
  *      Without USB: press GP20 and GP21 together, then let go.
+ *   o  obstacle scan test: while IDLE the controller sweeps the
+ *      ultrasonic -45..+45 deg and prints every reading and the profile
+ *      (no driving)
+ *   v  servo test: 'v' then an angle and Enter (for example v-30), while
+ *      IDLE the sensor turns there slowly (+ = left); limited to
+ *      +-SERVO_LIMIT_DEG
  *   c  record the 3 IR sensors every 4 ms for 8 s and print the samples
  *      (tools/console.py capture saves them to a file)
  *   i  print the IMU tilt every 20 ms (pitch, roll, one-wheel lift) for up
@@ -48,6 +54,10 @@
 #define IMU_CAPTURE_SAMPLES 750u    /* 750 x 20 ms = 15 s at most. */
 #define IMU_LOG_MAX         300u    /* imu.c's test drive recording. */
 #define IMU_STOP_KEY        'x'
+#define NUMBER_MAX_CHARS    5u
+#define NUMBER_WAIT_US      300000u
+#define DECIMAL             10
+#define SERVO_OFFSET        128
 
 static char const * const g_state_names[STATE_COUNT] =
 {
@@ -71,6 +81,7 @@ static void console_capture_imu(void);
 static void console_print_imu_row(uint32_t elapsed, packed_imu_tilt_t tilt,
                                   int32_t counts);
 static void console_print_imu_log(void);
+static int32_t console_read_number(void);
 static void console_task(void * p_arg);
 
 /* IR recording for 'c' (only the console task uses it). */
@@ -439,6 +450,43 @@ console_print_imu_log (void)
 }
 
 /*!
+ * @brief Read a signed whole number typed after a command letter (ends at
+ * Enter, a non-digit or NUMBER_MAX_CHARS characters).
+ *
+ * @return The number, 0 if none was typed.
+ */
+static int32_t
+console_read_number (void)
+{
+    int32_t  value      = 0;
+    bool     b_negative = false;
+    bool     b_done     = false;
+    uint32_t used       = 0u;
+
+    while ((!b_done) && (used < NUMBER_MAX_CHARS))
+    {
+        int32_t key = getchar_timeout_us(NUMBER_WAIT_US);
+
+        if (('-' == key) && (0u == used))
+        {
+            b_negative = true;
+        }
+        else if ((key >= '0') && (key <= '9'))
+        {
+            value = (value * DECIMAL) + (key - '0');
+        }
+        else
+        {
+            b_done = true;           /* Enter, timeout or anything else. */
+        }
+
+        used++;
+    }
+
+    return (b_negative ? -value : value);
+}
+
+/*!
  * @brief The console task: poll USB for a command letter.
  *
  * @param[in] p_arg  Unused.
@@ -488,6 +536,25 @@ console_task (void * p_arg)
         {
             console_dump_barcode();
         }
+        else if ('v' == key)
+        {
+            packed_controller_event_t event = { .raw = 0u };
+            int32_t                   angle = console_read_number();
+
+            angle = packed_clamp_i32(angle, -SERVO_LIMIT_DEG,
+                                     SERVO_LIMIT_DEG);
+            event.f.type    = EVT_SERVO_TEST;
+            /* Cast: angle + 128 is 83..173 here. */
+            event.f.payload = (uint32_t) (angle + SERVO_OFFSET);
+            (void) controller_post_event(event);
+        }
+        else if ('o' == key)
+        {
+            packed_controller_event_t event = { .raw = 0u };
+
+            event.f.type = EVT_SCAN_TEST;
+            (void) controller_post_event(event);
+        }
         else if ('t' == key)
         {
             packed_controller_event_t event = { .raw = 0u };
@@ -502,7 +569,9 @@ console_task (void * p_arg)
                    "d = its readings, c = record the IR sensors for 8 s, "
                    "i = print the IMU tilt (x stops it), "
                    "j = tilt from the last test drive, "
-                   "t = barcode test drive (moves the car!)\n");
+                   "t = barcode test drive (moves the car!), "
+                   "o = obstacle scan test (no driving), "
+                   "v<angle> = point the ultrasonic (e.g. v-30)\n");
         }
         else
         {

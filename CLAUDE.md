@@ -43,6 +43,11 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
    - `python tools/console.py watch`: stream everything the car prints until Ctrl+C.
    - `python tools/console.py imu` (or `imu 8` for 8 s): 3 s of pitch, roll and
      one-wheel lift (every 20 ms), shown live and saved to `imu_<time>.txt`.
+   - `python tools/console.py scan`: obstacle scan test (car IDLE, nothing moves but the
+     servo): every ultrasonic reading -45..+45 deg and the profile (closest, width,
+     edges, bypass side); the profile also goes out as an MQTT `OBSTACLE` event.
+   - `python tools/console.py servo 30`: turn the ultrasonic slowly to 30 deg left
+     (`servo -30` right, `servo 0` straight), to check it clears the board above it.
    - `python tools/console.py imulog`: the 6 s of tilt the car recorded during its last
      test drive (GP20 + GP21, no USB needed while it drives), saved the same way.
      The car also prints `HUMP (one wheel, side ramp) peak N mm ...` when a ramp ends.
