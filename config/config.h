@@ -82,6 +82,12 @@
 #define STEER_MAX_FRAC          0.8f
 #define CORNER_SLOWDOWN         0.0f    /* Base x (1 - this x |error|).
                                          * TRIED 0.5: worse.                */
+#define SHARP_CORNER_START      0.6f    /* |error| above this = a sharp     */
+#define SHARP_CORNER_MIN        0.5f    /* curve: slow down to this x base  */
+                                        /* at full error (steering stays   */
+                                        /* the same, so it turns tighter). */
+                                        /* 10 Nov: error stuck at -14/15   */
+                                        /* in the circle, line slid out.   */
 #define RAMP_SPEED_FACTOR       0.7f    /* Slower while the car is tilted.  */
 #define SEARCH_MAX_DEG          70.0f   /* Line search sweeps this far each
                                          * side, then stops (an unbounded
@@ -99,15 +105,31 @@
  */
 #define BARCODE_SAMPLE_MS       2u
 #define BARCODE_TRIGGER         700u    /* ADC counts above white = dark.  */
+                                        /* 400 (tried 10 Nov) let the foam */
+                                        /* track trigger and hold captures */
+                                        /* open; track bars read 2600+.    */
 #define BARCODE_END_COUNTS      80u     /* ~25 mm past the last dark spot: */
                                         /* the widest space is ~13 mm, and */
                                         /* a crossing line can follow soon. */
 #define BARCODE_QUIET_MS        3000u   /* Or this long without dark (a  */
                                         /* slow hand push takes 1.5 s+   */
                                         /* over the thin-bar stretches). */
+#define BARCODE_MAX_MS          8000u   /* A capture never lasts longer.  */
 #define BARCODE_MIN_PEAKS       4u      /* Fewer dark peaks = a line, not  */
                                         /* a barcode: not reported.        */
-#define BARCODE_SPEED_MM_S      120.0f
+#define BARCODE_SPEED_MM_S      80.0f   /* Was 120: wobbled over the bars. */
+#define BARCODE_STEER_FACTOR    0.5f    /* Steering x this while reading;  */
+                                        /* a lost line is then crossed    */
+                                        /* straight, not searched for (a  */
+                                        /* search spin swept the sensor   */
+                                        /* across the bars, 10 Nov).      */
+#define BARCODE_SENSOR_LEFT_MM  0.0f    /* MEASURE: the barcode sensor's   */
+                                        /* sideways distance LEFT of the   */
+                                        /* car's middle (between the two   */
+                                        /* tyres). When the car turns, the */
+                                        /* sensor moves less (or more) than*/
+                                        /* the middle: the capture position*/
+                                        /* is corrected with this. 0 = off.*/
 #define BARCODE_TEST_MM         350.0f  /* Console 't': drive straight this */
 #define BARCODE_TEST_SPEED_MM_S 100.0f  /* far (no line needed) and stop.   */
 
@@ -152,6 +174,10 @@
 #define HUMP_LIFT_SETTLE_MS     300u    /* Level this long ends an event.  */
 #define HUMP_LIFT_MIN_MS        200u    /* Shorter events are jolts.       */
 #define HUMP_LIFT_MIN_PEAK_MM   3.0f
+#define HUMP_LIFT_MIN_LENGTH_MM 20u     /* Wheels must roll this far: no   */
+                                        /* events when the car is picked   */
+                                        /* up or tilted by hand (10 Nov:   */
+                                        /* ~25 false beeps while idle).    */
 #define HUMP_LIFT_END_FRACTION  0.4f    /* Or below 40 % of the peak.      */
 #define HUMP_MAX_YAW_DPS        60.0f   /* No new event while spinning.    */
 /* From 3 hand-push recordings (2026-11-04, ramp ~9 mm): pushes rocked the
@@ -191,16 +217,21 @@
 #define OBSTACLE_JUMP_CM        5u      /* Bottle 28 cm / box 35 cm beside */
                                         /* it were merged at 8.            */
 #define OBSTACLE_PATH_DEG       15      /* The obstacle is within +-this.  */
-#define OBSTACLE_BEAM_HALF_DEG  0       /* MEASURED: a flat box reads its  */
-                                        /* width with 0 (a round bottle    */
-                                        /* reads about 2x: safe side).     */
+#define OBSTACLE_BEAM_HALF_DEG  15      /* Was 0 (MEASURED: a flat box read */
+                                        /* its width). 10 Nov: a 10 cm     */
+                                        /* obstacle read 32 cm wide.       */
 #define OBSTACLE_ZONE_CM        30u     /* Beside it up to this far beyond */
                                         /* counts against the clearance.   */
 #define OBSTACLE_NEED_CM        26u     /* Margin 10 + car width 16.       */
-#define BYPASS_MARGIN_MM        100.0f
+#define BYPASS_MARGIN_MM        50.0f   /* Clearance (100, 40, 80 tried).  */
 #define CAR_HALF_WIDTH_MM       80.0f
-#define OBSTACLE_DEPTH_MM       200.0f
+#define OBSTACLE_DEPTH_MM       120.0f  /* Track obstacle 10 cm + 2.     */
 #define BYPASS_SPEED_MM_S       120.0f
+#define BYPASS_TURN_SPEED_MM_S  60.0f   /* Turns: at 120 they slid past   */
+                                        /* 90 deg on the foam (10 Nov).   */
+#define BYPASS_ANGLE_DEG        90.0f   /* Turn out/back (45 = diagonal).  */
+#define BYPASS_ALIGN_MIN_DEG    45.0f   /* Last turn onto the line: stop   */
+#define BYPASS_ALIGN_MAX_DEG    120.0f  /* when it is seen in this range.  */
 #define REACQUIRE_MAX_MM        500.0f
 #define AVOID_ENABLED           1       /* Only once motion is calibrated. */
 
@@ -209,6 +240,7 @@
 #define TOPIC_BASE              "robocar/" DEVICE_ID
 #define TELEMETRY_PERIOD_MS     500u
 #define HEARTBEAT_PERIOD_MS     2000u
+#define LIVE_PERIOD_MS          50u     /* tools/live.py frame, 20 Hz. */
 #define RECONNECT_PERIOD_MS     5000u
 
 /* -------------------------------------------------- task priorities */

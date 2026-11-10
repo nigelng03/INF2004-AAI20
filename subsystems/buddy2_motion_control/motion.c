@@ -67,6 +67,15 @@ typedef struct
     float32_t arc_counts;
 } motion_turn_ctx_t;
 
+/* Context of a "turn until a condition" move. */
+typedef struct
+{
+    motion_turn_ctx_t     turn;
+    float32_t             min_counts;   /* Ignore the condition before.  */
+    motion_condition_fn_t p_condition;
+    bool                  b_found;
+} motion_turn_until_ctx_t;
+
 /* Context of a "drive until a condition" move. */
 typedef struct
 {
@@ -107,6 +116,8 @@ static uint32_t motion_timeout_ms(float32_t distance_mm,
 static bool     motion_distance_done(void * p_ctx);
 static bool     motion_turn_done(void * p_ctx);
 static bool     motion_until_done(void * p_ctx);
+static bool     motion_turn_until_done(void * p_ctx);
+static float32_t motion_turned_counts(motion_turn_ctx_t const * p_move);
 static int16_t  motion_speed_to_i16(float32_t speed_mm_s);
 
 /*!
@@ -359,6 +370,58 @@ motion_turn (float32_t degrees, float32_t speed_mm_s,
     return (motion_run_until(motion_turn_done, &ctx, p_abort,
                              motion_timeout_ms(ctx.arc_counts * mm_per_count,
                                                speed_mm_s)));
+}
+
+/*!
+ * @brief Spin on the spot until a condition is true (checked only after
+ * min_degrees) or max_degrees is reached. Used to turn back onto the line
+ * after an obstacle bypass: stop where the line is instead of a fixed 90.
+ *
+ * @param[in] max_degrees  + = left (counter-clockwise), - = right.
+ * @param[in] min_degrees  Turn at least this far (same sign ignored).
+ * @param[in] speed_mm_s   Wheel speed (magnitude used).
+ * @param[in] p_condition  Checked while turning.
+ * @param[in] p_abort      Checked while turning; may be NULL.
+ *
+ * @return true only if the condition became true.
+ */
+bool
+motion_turn_until (float32_t max_degrees, float32_t min_degrees,
+                   float32_t speed_mm_s, motion_condition_fn_t p_condition,
+                   motion_abort_fn_t p_abort)
+{
+    motion_turn_until_ctx_t ctx;
+    float32_t               mm_per_count;
+    float32_t               track_width_mm;
+    float32_t               counts_per_deg;
+    int16_t                 wheel_speed = motion_speed_to_i16(
+        fabsf(speed_mm_s));
+
+    motion_get_calibration(&mm_per_count, &track_width_mm);
+    motion_get_counts(&ctx.turn.left_start, &ctx.turn.right_start);
+    counts_per_deg      = ((PI_F * track_width_mm) / DEGREES_PER_TURN)
+                          / mm_per_count;
+    ctx.turn.arc_counts = counts_per_deg * fabsf(max_degrees);
+    ctx.min_counts      = counts_per_deg * fabsf(min_degrees);
+    ctx.p_condition     = p_condition;
+    ctx.b_found         = false;
+
+    if (max_degrees >= 0.0f)
+    {
+        /* Left turn: left wheel backwards. Cast: |speed| <= 32767. */
+        motion_command(MOTION_SPEED, (int16_t) -wheel_speed, wheel_speed);
+    }
+    else
+    {
+        /* Cast: |speed| <= 32767, so the negation fits int16_t. */
+        motion_command(MOTION_SPEED, wheel_speed, (int16_t) -wheel_speed);
+    }
+
+    (void) motion_run_until(motion_turn_until_done, &ctx, p_abort,
+                            motion_timeout_ms(ctx.turn.arc_counts
+                                              * mm_per_count, speed_mm_s));
+
+    return (ctx.b_found);
 }
 
 /*!
@@ -762,6 +825,51 @@ motion_turn_done (void * p_ctx)
     moved_right = fabsf((float32_t) (right - p_move->right_start));
 
     return (((moved_left + moved_right) * HALF) >= p_move->arc_counts);
+}
+
+/*!
+ * @brief Wheel counts turned so far (mean of both wheels' movement).
+ *
+ * @param[in] p_move  The turn.
+ *
+ * @return Counts.
+ */
+static float32_t
+motion_turned_counts (motion_turn_ctx_t const * p_move)
+{
+    int32_t left;
+    int32_t right;
+
+    motion_get_counts(&left, &right);
+
+    /* Casts: count differences to float for the averaging. */
+    return ((fabsf((float32_t) (left - p_move->left_start))
+             + fabsf((float32_t) (right - p_move->right_start))) * HALF);
+}
+
+/*!
+ * @brief motion_turn_until(): the condition after min_counts, or the
+ * full turn.
+ *
+ * @param[in,out] p_ctx  A motion_turn_until_ctx_t.
+ *
+ * @return true when done.
+ */
+static bool
+motion_turn_until_done (void * p_ctx)
+{
+    /* Cast: motion_turn_until() passes a motion_turn_until_ctx_t. */
+    motion_turn_until_ctx_t * p_move = (motion_turn_until_ctx_t *) p_ctx;
+    float32_t const           turned = motion_turned_counts(&p_move->turn);
+    bool                      b_done = (turned >= p_move->turn.arc_counts);
+
+    if ((turned >= p_move->min_counts) && (p_move->p_condition()))
+    {
+        p_move->b_found = true;
+        b_done          = true;
+    }
+
+    return (b_done);
 }
 
 /*!

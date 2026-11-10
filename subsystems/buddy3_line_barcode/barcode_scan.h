@@ -38,6 +38,8 @@ typedef struct
     uint16_t bars[BARCODE_SCAN_BARS];       /* Their bin positions.       */
     char     letter;                        /* 'A'..'Z', or 0 = none.     */
     bool     b_reversed;                    /* Read from the end.         */
+    bool     b_by_position;                 /* Found by the 15-bar        */
+                                            /* position fallback.         */
     uint16_t fit_x100;                      /* Fit error, narrow units.   */
     uint16_t narrow_x10;                    /* Narrow width, bins x 10.   */
 } barcode_scan_result_t;

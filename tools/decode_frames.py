@@ -3,6 +3,8 @@
   python tools/decode_frames.py t  <hex>     telemetry frame (14 bytes)
   python tools/decode_frames.py hb <hex>     heartbeat (4 bytes)
   python tools/decode_frames.py e  <hex>     event (4 bytes)
+  python tools/decode_frames.py f  <hex>     live frame (16 bytes)
+  python tools/decode_frames.py bc <hex>     barcode capture part
   python tools/decode_frames.py c  START|STOP|SPEED <mm/s>|NAV LEFT ...   -> command byte
 
 Live view (needs paho-mqtt):  python tools/decode_frames.py live <broker-ip>
@@ -90,6 +92,53 @@ def event(data):
     return e
 
 
+def live_frame(data):
+    """LIVE frame, topic .../f (frame.h)."""
+    b = Bits(data)
+    if b.get(3) != 1:
+        raise ValueError("unknown frame version")
+    f = {"seq": b.get(8), "state": name(STATES, b.get(3)),
+         "ir_edge": b.get(12), "ir_center": b.get(12), "ir_outer": b.get(12),
+         "line_error": b.get(5, True)}
+    f["line_lost"], f["crossing"], f["barcode_busy"] = (bool(b.get(1)), bool(b.get(1)),
+                                                        bool(b.get(1)))
+    f["speed_left_mm_s"], f["speed_right_mm_s"] = b.get(11, True), b.get(11, True)
+    f["distance_mm"] = b.get(16)
+    f["roll_deg"] = b.get(10, True) / 10
+    f["lift_mm"] = b.get(9) / 10
+    f["steady"] = bool(b.get(1))
+    o = b.get(9)
+    f["obstacle_cm"] = None if o == 511 else o
+    return f
+
+
+def barcode_part(data):
+    """BARCODE CAPTURE part, topic .../bc (frame.h): header + 12-bit readings."""
+    b = Bits(data)
+    if b.get(3) != 1:
+        raise ValueError("unknown frame version")
+    p = {"capture": b.get(5), "part": b.get(4), "parts": b.get(4), "count": b.get(11)}
+    s = b.get(6)
+    p["letter"] = CODE39[s] if s < len(CODE39) else None
+    p["by_time"] = bool(b.get(1))
+    p["strong_peaks"] = b.get(6)
+    b.pos = 6 * 8
+    p["samples"] = [b.get(12) for _ in range(((len(data) - 6) * 8) // 12)]
+    return p
+
+
+def barcode_raw_part(data):
+    """BARCODE RAW part, topic .../br (frame.h): every 2 ms sample with each
+    wheel's movement since the previous sample."""
+    b = Bits(data)
+    if b.get(3) != 1:
+        raise ValueError("unknown frame version")
+    p = {"capture": b.get(5), "part": b.get(6), "parts": b.get(6), "total": b.get(12)}
+    p["samples"] = [(b.get(12), b.get(4, True), b.get(4, True))
+                    for _ in range(((len(data) - 4) * 8) // 20)]
+    return p
+
+
 def command(words):
     cmd = COMMANDS[words[0].upper()]
     arg = 0
@@ -102,7 +151,8 @@ def command(words):
 
 def live(broker):
     import paho.mqtt.client as mqtt
-    decoders = {"t": telemetry, "hb": heartbeat, "e": event}
+    decoders = {"t": telemetry, "hb": heartbeat, "e": event, "f": live_frame,
+                "bc": lambda d: {k: v for k, v in barcode_part(d).items() if k != "samples"}}
 
     def on_message(_c, _u, msg):
         kind = msg.topic.rsplit("/", 1)[-1]
@@ -133,4 +183,5 @@ if __name__ == "__main__":
     elif kind == "c":
         print(command(rest).hex())
     else:
-        print({"t": telemetry, "hb": heartbeat, "e": event}[kind](bytes.fromhex(rest[0])))
+        print({"t": telemetry, "hb": heartbeat, "e": event, "f": live_frame,
+               "bc": barcode_part, "br": barcode_raw_part}[kind](bytes.fromhex(rest[0])))

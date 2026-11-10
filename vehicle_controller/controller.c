@@ -100,6 +100,7 @@ typedef struct
 static QueueHandle_t      gh_events;          /* Events (.raw), 16 deep. */
 static volatile uint32_t  g_status;           /* packed_controller_status_t. */
 static controller_state_t g_ctrl;
+static volatile bool       gb_stop_now;   /* Remote STOP, set by telemetry. */
 /* Last motion-calibration result, kept in RAM so the USB console can show
  * it after the car is plugged back in (calibration is done without USB).
  */
@@ -333,7 +334,18 @@ controller_set_state (packed_vehicle_state_t state,
 static bool
 controller_abort_requested (void)
 {
-    return ((ui_any_pressed()) || (g_ctrl.remote_stop));
+    return ((ui_any_pressed()) || (g_ctrl.remote_stop) || (gb_stop_now));
+}
+
+/*!
+ * @brief A remote STOP arrived (telemetry, MQTT callback): abort any
+ * blocking move now. The STOP event itself only reaches the controller
+ * after the move, which on 10 Nov meant a bypass ran 6 s past STOP.
+ */
+void
+controller_request_stop (void)
+{
+    gb_stop_now = true;
 }
 
 /*!
@@ -377,6 +389,7 @@ controller_stop (packed_stop_reason_t reason)
     (void) ui_button_update(UI_BUTTON_GO);
     (void) ui_button_update(UI_BUTTON_CAL);
     g_ctrl.remote_stop = false;
+    gb_stop_now        = false;
     ui_show(UI_RED);
     ui_beep(1u, 500u, 800u);
 }
@@ -1062,6 +1075,7 @@ controller_handle_barcode (packed_controller_event_t event)
 
         if (STATE_FOLLOW == g_ctrl.state)
         {
+            ui_beep(1u, 80u, 3000u);     /* Short: the car is moving. */
             controller_act_on_barcode(command);
         }
         else if (STATE_IDLE == g_ctrl.state)
@@ -1080,6 +1094,14 @@ controller_handle_barcode (packed_controller_event_t event)
         if (STATE_IDLE == g_ctrl.state)
         {
             ui_beep(2u, 200u, 700u);     /* Hand/test drive: failed. */
+        }
+        else if (STATE_FOLLOW == g_ctrl.state)
+        {
+            ui_beep(2u, 60u, 700u);      /* Short: the car is moving. */
+        }
+        else
+        {
+            /* Calibrating, lost, avoiding or stopped: report only. */
         }
     }
 }
@@ -1308,6 +1330,7 @@ controller_state_idle (ui_press_t go_press, ui_press_t cal_press)
     else if ((UI_PRESS_SHORT == go_press) || (g_ctrl.remote_start))
     {
         g_ctrl.remote_start = false;
+        gb_stop_now         = false;   /* An old STOP must not abort. */
 
         if (b_calibrated)
         {
@@ -1465,6 +1488,14 @@ controller_state_follow (void)
         {
             /* Holding straight through a crossing (already commanded). */
         }
+        else if ((0u != line.f.lost) && (barcode_busy()))
+        {
+            /* Reading a barcode: carry on straight. A search spin would
+             * sweep the sensor across the bars; search after the barcode.
+             * Casts: speeds are at most a few hundred mm/s.
+             */
+            motion_command(MOTION_SPEED, (int16_t) base, (int16_t) base);
+        }
         else if (0u != line.f.lost)
         {
             controller_enter_lost(line);
@@ -1493,6 +1524,15 @@ controller_steer (packed_line_status_t line, float32_t base)
     float32_t correction;
     float32_t limit;
 
+    if (size > SHARP_CORNER_START)
+    {
+        /* Sharp curve: slower, so the same steering turns tighter. */
+        float32_t depth = fminf((size - SHARP_CORNER_START)
+                                / (1.0f - SHARP_CORNER_START), 1.0f);
+
+        speed *= 1.0f - ((1.0f - SHARP_CORNER_MIN) * depth);
+    }
+
     /* Gentle near the centre (straights stay calm), stronger far off-centre
      * (corners): KP2 x error x |error| grows with the square.
      */
@@ -1501,6 +1541,11 @@ controller_steer (packed_line_status_t line, float32_t base)
                                   + (STEER_KD * (error - g_ctrl.last_error)));
     limit      = STEER_MAX_FRAC * speed;
     correction = fmaxf(fminf(correction, limit), -limit);
+
+    if (barcode_busy())
+    {
+        correction *= BARCODE_STEER_FACTOR;   /* Calm over the bars. */
+    }
     g_ctrl.last_error = error;
     /* Casts: speeds are at most a few hundred mm/s. */
     motion_command(MOTION_SPEED, (int16_t) (speed - correction),
@@ -1615,6 +1660,7 @@ controller_state_avoid (void)
     }
     else if (scanner_bypass(&profile, &detail, controller_abort_requested))
     {
+        barcode_cancel();          /* Line crossings on the way back. */
         controller_end_crossing();
         controller_set_state(STATE_FOLLOW, STOP_NONE);
     }

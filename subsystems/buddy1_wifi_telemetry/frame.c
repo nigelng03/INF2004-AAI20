@@ -25,6 +25,22 @@
 #define CMD_SHIFT           5u
 #define CMD_MASK            0x7u
 #define ARG_MASK            0x1Fu
+#define ADC_BITS            12u
+#define ADC_MAX             4095
+#define DISTANCE_MM_MASK    0xFFFFu
+#define ROLL_MAX            511
+#define LIFT_MAX            511
+#define CAPTURE_BITS        5u
+#define CAPTURE_MASK        0x1Fu
+#define PART_BITS           4u
+#define COUNT_BITS          11u
+#define COUNT_MAX           2047
+#define PEAKS_BITS          6u
+#define PEAKS_MAX           63
+#define BITS_PER_BYTE       8u
+#define RAW_PART_BITS       6u
+#define RAW_TOTAL_BITS      12u
+#define RAW_TOTAL_MAX       4095
 
 /*!
  * @brief Append a value MSB-first at a bit position.
@@ -266,6 +282,153 @@ frame_pack_command (frame_remote_cmd_t command, uint8_t arg)
     /* Cast: 3 bits << 5 plus 5 bits fit one byte. */
     return ((uint8_t) (((cmd_bits & CMD_MASK) << CMD_SHIFT)
                        | (arg & ARG_MASK)));
+}
+
+/*!
+ * @brief Append a value clamped to 0..high (MSB-first).
+ *
+ * @param[in,out] p_buf     The frame.
+ * @param[in,out] p_bitpos  The bit position; advanced by bits.
+ * @param[in]     value     The value.
+ * @param[in]     high      The largest value the field holds.
+ * @param[in]     bits      The field's width.
+ */
+static void
+frame_put_clamped (uint8_t * p_buf, uint16_t * p_bitpos, int32_t value,
+                   int32_t high, uint8_t bits)
+{
+    /* Cast: clamped to 0..high first, so never negative. */
+    frame_bits_put(p_buf, p_bitpos,
+                   (uint32_t) packed_clamp_i32(value, 0, high), bits);
+}
+
+/*!
+ * @brief Pack a live frame (LIVE_FRAME_BYTES).
+ *
+ * @param[in]  p_live  The values.
+ * @param[out] p_out   LIVE_FRAME_BYTES bytes.
+ */
+void
+frame_pack_live (frame_live_t const * p_live, uint8_t * p_out)
+{
+    uint16_t bitpos = 0u;
+
+    memset(p_out, 0, LIVE_FRAME_BYTES);
+    frame_bits_put(p_out, &bitpos, FRAME_VERSION, VERSION_BITS);
+    frame_bits_put(p_out, &bitpos, p_live->seq, SEQ_BITS);
+    frame_bits_put(p_out, &bitpos, p_live->state, STATE_BITS);
+    frame_put_clamped(p_out, &bitpos, p_live->ir_edge, ADC_MAX, ADC_BITS);
+    frame_put_clamped(p_out, &bitpos, p_live->ir_center, ADC_MAX, ADC_BITS);
+    frame_put_clamped(p_out, &bitpos, p_live->ir_outer, ADC_MAX, ADC_BITS);
+    frame_bits_put(p_out, &bitpos, packed_to_field(packed_clamp_i32(
+        p_live->line_error, -LINE_ERROR_MAX, LINE_ERROR_MAX),
+        LINE_ERROR_BITS), LINE_ERROR_BITS);
+    frame_bits_put(p_out, &bitpos, p_live->line_lost, FLAG_BITS);
+    frame_bits_put(p_out, &bitpos, p_live->crossing, FLAG_BITS);
+    frame_bits_put(p_out, &bitpos, p_live->barcode_busy, FLAG_BITS);
+    frame_bits_put(p_out, &bitpos, packed_to_field(packed_clamp_i32(
+        p_live->speed_left, -SPEED_FIELD_MAX, SPEED_FIELD_MAX),
+        SPEED_FIELD_BITS), SPEED_FIELD_BITS);
+    frame_bits_put(p_out, &bitpos, packed_to_field(packed_clamp_i32(
+        p_live->speed_right, -SPEED_FIELD_MAX, SPEED_FIELD_MAX),
+        SPEED_FIELD_BITS), SPEED_FIELD_BITS);
+    frame_bits_put(p_out, &bitpos, p_live->distance_mm & DISTANCE_MM_MASK,
+                   DISTANCE_BITS);
+    frame_bits_put(p_out, &bitpos, packed_to_field(packed_clamp_i32(
+        p_live->roll_10th_deg, -ROLL_MAX - 1, ROLL_MAX), IMU_TILT_BITS),
+        IMU_TILT_BITS);
+    frame_put_clamped(p_out, &bitpos, p_live->lift_10th_mm, LIFT_MAX,
+                      IMU_LIFT_BITS);
+    frame_bits_put(p_out, &bitpos, p_live->steady, FLAG_BITS);
+    frame_put_clamped(p_out, &bitpos, p_live->obstacle_cm, OBSTACLE_MAX,
+                      OBSTACLE_BITS);
+}
+
+/*!
+ * @brief Pack one part of a barcode capture.
+ *
+ * @param[in]  p_header   The part's header.
+ * @param[in]  p_samples  This part's readings (raw ADC).
+ * @param[in]  samples    How many, 0..BARCODE_PART_SAMPLES.
+ * @param[out] p_out      At least BARCODE_PART_MAX_BYTES bytes.
+ *
+ * @return The number of bytes to publish.
+ */
+uint16_t
+frame_pack_barcode_part (frame_barcode_header_t const * p_header,
+                         uint16_t const * p_samples, uint16_t samples,
+                         uint8_t * p_out)
+{
+    uint16_t bitpos = 0u;
+    /* Cast: BARCODE_PART_SAMPLES (128) fits uint16_t. */
+    uint16_t count  = (samples > BARCODE_PART_SAMPLES)
+                      ? (uint16_t) BARCODE_PART_SAMPLES : samples;
+
+    memset(p_out, 0, BARCODE_PART_MAX_BYTES);
+    frame_bits_put(p_out, &bitpos, FRAME_VERSION, VERSION_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->capture & CAPTURE_MASK,
+                   CAPTURE_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->part, PART_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->parts, PART_BITS);
+    frame_put_clamped(p_out, &bitpos, p_header->count, COUNT_MAX, COUNT_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->symbol & BARCODE_MASK,
+                   BARCODE_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->by_time, FLAG_BITS);
+    frame_put_clamped(p_out, &bitpos, p_header->strong_peaks, PEAKS_MAX,
+                      PEAKS_BITS);
+    bitpos = BARCODE_HEADER_BYTES * BITS_PER_BYTE;     /* Spare bits: 0. */
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        frame_put_clamped(p_out, &bitpos, p_samples[index], ADC_MAX,
+                          ADC_BITS);
+    }
+
+    /* Cast: at most 6 + 192 bytes. */
+    return ((uint16_t) ((bitpos + (BITS_PER_BYTE - 1u)) / BITS_PER_BYTE));
+}
+
+/*!
+ * @brief Pack one part of a capture's raw samples.
+ *
+ * @param[in]  p_header   The part's header.
+ * @param[in]  p_samples  This part's samples.
+ * @param[in]  samples    How many, 0..BARCODE_RAW_PART_SAMPLES.
+ * @param[out] p_out      At least BARCODE_RAW_PART_MAX_BYTES bytes.
+ *
+ * @return The number of bytes to publish.
+ */
+uint16_t
+frame_pack_barcode_raw_part (frame_raw_header_t const * p_header,
+                             packed_barcode_raw_t const * p_samples,
+                             uint16_t samples, uint8_t * p_out)
+{
+    uint16_t bitpos = 0u;
+    /* Cast: BARCODE_RAW_PART_SAMPLES (64) fits uint16_t. */
+    uint16_t count  = (samples > BARCODE_RAW_PART_SAMPLES)
+                      ? (uint16_t) BARCODE_RAW_PART_SAMPLES : samples;
+
+    memset(p_out, 0, BARCODE_RAW_PART_MAX_BYTES);
+    frame_bits_put(p_out, &bitpos, FRAME_VERSION, VERSION_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->capture & CAPTURE_MASK,
+                   CAPTURE_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->part, RAW_PART_BITS);
+    frame_bits_put(p_out, &bitpos, p_header->parts, RAW_PART_BITS);
+    frame_put_clamped(p_out, &bitpos, p_header->total, RAW_TOTAL_MAX,
+                      RAW_TOTAL_BITS);
+
+    for (uint32_t index = 0u; index < count; index++)
+    {
+        frame_bits_put(p_out, &bitpos, p_samples[index].f.value,
+                       BARCODE_ADC_BITS);
+        frame_bits_put(p_out, &bitpos, p_samples[index].f.d_left,
+                       BARCODE_DELTA_BITS);
+        frame_bits_put(p_out, &bitpos, p_samples[index].f.d_right,
+                       BARCODE_DELTA_BITS);
+    }
+
+    /* Cast: at most 4 + 160 bytes. */
+    return ((uint16_t) ((bitpos + (BITS_PER_BYTE - 1u)) / BITS_PER_BYTE));
 }
 
 /*!

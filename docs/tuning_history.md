@@ -13,6 +13,7 @@ What was measured or tried on the real car, so nobody repeats a failed experimen
 | 10-27 | **straddle, KP 60, STEER_FILTER 0.3** | **Good: "follows decently", runs the full figure-8 track** (current) |
 | 10-29 | + STEER_KP2 60 (extra corner gain) + CORNER_SLOWDOWN 0.5 | **Worse**: jittery turns, lost the line, U-turns. Reverted to 0 |
 | 10-29 | RAMP_SPEED_FACTOR 0.7 (slower while tilted) | Kept |
+| 11-10 | SHARP_CORNER_START 0.6 / SHARP_CORNER_MIN 0.5: slow down only when \|error\| > 0.6 (down to half speed at full error), steering unchanged | To test: in the circle the error sat at -14/15 with full steering and the line slid out (live log 16:21) |
 
 Known open issue: in tight corners the line sometimes slips outside both sensors (LEDs
 cyan); the bounded search (+-70 deg) usually recovers. Change ONE value at a time.

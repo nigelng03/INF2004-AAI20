@@ -46,6 +46,11 @@ bool                   motion_drive_distance(float32_t distance_mm,
                                              motion_abort_fn_t p_abort);
 bool                   motion_turn(float32_t degrees, float32_t speed_mm_s,
                                    motion_abort_fn_t p_abort);
+bool                   motion_turn_until(float32_t max_degrees,
+                                         float32_t min_degrees,
+                                         float32_t speed_mm_s,
+                                         motion_condition_fn_t p_condition,
+                                         motion_abort_fn_t p_abort);
 bool                   motion_drive_until(motion_condition_fn_t p_condition,
                                           float32_t speed_mm_s,
                                           float32_t max_mm,

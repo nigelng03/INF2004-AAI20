@@ -4,6 +4,7 @@
  * count), decoding and the letter -> command table.
  */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "barcode.h"
@@ -30,6 +31,7 @@
 #define TIME_BIN_SAMPLES   6u      /* Fallback: one bin per 12 ms (12 s).  */
 #define MIN_MOVED_COUNTS   20      /* Less = the wheels did not turn.      */
 #define BARCODE_STACK_WORDS 1024u
+#define RAW_MAX            2048u   /* Raw samples kept: 4 s at 2 ms.       */
 
 /* One row of the letter -> command table. */
 typedef struct
@@ -41,8 +43,10 @@ typedef struct
 /* One reading from before a trigger. */
 typedef struct
 {
-    int32_t  position;            /* Encoder count. */
-    uint16_t value;               /* ADC reading.   */
+    int32_t  position;            /* Encoder count.     */
+    int32_t  left;                /* Wheel counts.      */
+    int32_t  right;
+    uint16_t value;               /* ADC reading.       */
 } barcode_sample_t;
 
 static barcode_map_t const g_commands[] =
@@ -54,6 +58,7 @@ static barcode_map_t const g_commands[] =
 };
 
 static volatile bool  gb_busy;
+static volatile bool  gb_cancel;    /* Drop the capture in progress. */
 
 /* Capture state: only the barcode task uses these. */
 static uint32_t         g_sums[BARCODE_SCAN_MAX_BINS];
@@ -77,18 +82,33 @@ static uint16_t              g_last_count;
 static barcode_scan_result_t g_last_scan;
 static uint32_t              g_last_result;
 static bool                  gb_last_by_time;
+static volatile uint8_t      g_last_number;   /* +1 per saved capture. */
+
+/* The raw samples of a capture, with each wheel's movement, so the PC can
+ * check the sensor-offset correction (tools/live.py). Written by the
+ * barcode task while not locked; once a capture is kept it is locked until
+ * telemetry has sent it (barcode_raw_release), so the reader needs no copy.
+ */
+static packed_barcode_raw_t g_raw[RAW_MAX];
+static uint16_t             g_raw_count;
+static int32_t              g_raw_left;      /* Counts at the last sample. */
+static int32_t              g_raw_right;
+static volatile bool        gb_raw_locked;
+static volatile uint8_t     g_raw_number;    /* Capture it belongs to.     */
 
 static void     barcode_task(void * p_arg);
 static void     barcode_start_capture(int32_t position);
-static void     barcode_remember(int32_t position, int32_t value);
+static void     barcode_remember(int32_t position, int32_t value,
+                                 int32_t left, int32_t right);
 static void     barcode_add(int32_t position, int32_t value);
+static void     barcode_raw_add(int32_t value, int32_t left, int32_t right);
 static uint16_t barcode_build_bins(void);
 static uint16_t barcode_build_distance_bins(void);
 static void     barcode_finish_capture(void);
 static void     barcode_save_last(uint16_t count,
                                   barcode_scan_result_t const * p_scan,
                                   packed_barcode_result_t result);
-static int32_t  barcode_position(void);
+static int32_t  barcode_position(int32_t left, int32_t right);
 
 /*!
  * @brief Nothing to set up: the sensor's ADC pin belongs to line_init().
@@ -171,7 +191,30 @@ barcode_last_by_time (void)
 }
 
 /*!
- * @brief Copy the last capture (for the USB console).
+ * @brief Drop any capture in progress (the controller calls this after an
+ * obstacle bypass: crossing the line on the way back started a capture
+ * that kept the car in slow barcode mode, 10 Nov).
+ */
+void
+barcode_cancel (void)
+{
+    gb_cancel = true;
+}
+
+/*!
+ * @brief Which capture barcode_get_last() would return: it changes each
+ * time a new capture is kept (so telemetry can send each one once).
+ *
+ * @return The capture number (wraps at 256).
+ */
+uint8_t
+barcode_last_number (void)
+{
+    return (g_last_number);
+}
+
+/*!
+ * @brief Copy the last capture (for the USB console and telemetry).
  *
  * @param[out] p_bins     Receives the readings, one per encoder count.
  * @param[in]  max_count  Room in p_bins.
@@ -220,6 +263,7 @@ barcode_task (void * p_arg)
     int32_t       white_x16  = value * (1 << BASELINE_SHIFT);
     int32_t       last_dark  = 0;
     uint32_t      quiet_ms   = 0u;
+    uint32_t      capture_ms = 0u;
 
     (void) p_arg;
 
@@ -227,22 +271,33 @@ barcode_task (void * p_arg)
     {
         int32_t position;
         int32_t white;
+        int32_t left;
+        int32_t right;
 
         vTaskDelayUntil(&wake, pdMS_TO_TICKS(BARCODE_SAMPLE_MS));
-        position = barcode_position();
+        motion_get_counts(&left, &right);
+        position = barcode_position(left, right);
         /* Cast: a 12-bit reading, signed for the level arithmetic. */
         value    = (int32_t) line_read_outer();
         white    = white_x16 / (1 << BASELINE_SHIFT);
 
+        if (gb_cancel)
+        {
+            gb_cancel       = false;
+            gb_busy         = false;
+            g_history_count = 0u;
+        }
+
         if (!gb_busy)
         {
-            barcode_remember(position, value);
+            barcode_remember(position, value, left, right);
 
             if (value > (white + trigger))
             {
                 barcode_start_capture(position);
-                last_dark = position;
-                quiet_ms  = 0u;
+                last_dark  = position;
+                quiet_ms   = 0u;
+                capture_ms = 0u;
             }
             else if (value < (white + (trigger / 2)))
             {
@@ -262,14 +317,23 @@ barcode_task (void * p_arg)
             bool const b_dark = (value > (white + (trigger / 2)));
 
             barcode_add(position, value);
-            last_dark = b_dark ? position : last_dark;
-            quiet_ms  = b_dark ? 0u : (quiet_ms + BARCODE_SAMPLE_MS);
+            barcode_raw_add(value, left, right);
+            last_dark  = b_dark ? position : last_dark;
+            quiet_ms   = b_dark ? 0u : (quiet_ms + BARCODE_SAMPLE_MS);
+            capture_ms += BARCODE_SAMPLE_MS;
 
-            /* End 50 mm past the last dark spot, or (car stopped, or a
-             * hand test where the wheels slide) after a quiet time.
+            /* End 25 mm past the last dark spot, or (car stopped, or a
+             * hand test where the wheels slide) after a quiet time. Always
+             * end past the last bin or after BARCODE_MAX_MS: on 10 Nov a
+             * capture started on a curve never ended (the track read just
+             * "dark" enough) and kept the car in barcode mode for minutes.
              */
             if ((abs(position - last_dark) >= end_counts)
-                || (quiet_ms >= BARCODE_QUIET_MS))
+                || (quiet_ms >= BARCODE_QUIET_MS)
+                /* Cast: BARCODE_SCAN_MAX_BINS = 1024 fits int32_t. */
+                || ((position - g_origin)
+                    >= (int32_t) BARCODE_SCAN_MAX_BINS)
+                || (capture_ms >= BARCODE_MAX_MS))
             {
                 barcode_finish_capture();
             }
@@ -282,11 +346,16 @@ barcode_task (void * p_arg)
  *
  * @param[in] position  Encoder count.
  * @param[in] value     ADC reading.
+ * @param[in] left      Left wheel count.
+ * @param[in] right     Right wheel count.
  */
 static void
-barcode_remember (int32_t position, int32_t value)
+barcode_remember (int32_t position, int32_t value, int32_t left,
+                  int32_t right)
 {
     g_history[g_history_next].position = position;
+    g_history[g_history_next].left     = left;
+    g_history[g_history_next].right    = right;
     /* Cast: a 12-bit reading. */
     g_history[g_history_next].value    = (uint16_t) value;
     g_history_next  = (g_history_next + 1u) % HISTORY;
@@ -317,12 +386,24 @@ barcode_start_capture (int32_t position)
     g_lowest  = position;
     g_highest = position;
 
+    if (!gb_raw_locked)
+    {
+        uint32_t first = ((g_history_next + HISTORY) - g_history_count)
+                         % HISTORY;
+
+        g_raw_count = 0u;
+        g_raw_left  = g_history[first].left;
+        g_raw_right = g_history[first].right;
+    }
+
     for (uint32_t step = 0u; step < g_history_count; step++)
     {
         uint32_t slot = ((g_history_next + HISTORY) - g_history_count + step)
                         % HISTORY;
 
         barcode_add(g_history[slot].position, g_history[slot].value);
+        barcode_raw_add(g_history[slot].value, g_history[slot].left,
+                        g_history[slot].right);
     }
 
     g_history_count = 0u;
@@ -463,7 +544,12 @@ barcode_finish_capture (void)
     packed_controller_event_t event  = { .raw = 0u };
     uint16_t const            count  = barcode_build_bins();
 
-    if (barcode_scan_decode(g_bins, count, &scan))
+    /* The 15-bar position fallback needs real distances: on a capture
+     * binned by time (wheels still, car held by hand) it read noise as
+     * 'O' (10 Nov), so only the thick-bar decoder is trusted there.
+     */
+    if ((barcode_scan_decode(g_bins, count, &scan))
+        && (!((gb_by_time) && (scan.b_by_position))))
     {
         result.f.valid   = 1u;
         result.f.length  = 1u;
@@ -490,6 +576,12 @@ barcode_finish_capture (void)
     if (scan.strong_peaks >= MIN_SAVED_PEAKS)
     {
         barcode_save_last(count, &scan, result);
+
+        if ((!gb_raw_locked) && (g_raw_count > 0u))
+        {
+            g_raw_number  = g_last_number;
+            gb_raw_locked = true;       /* Until telemetry has sent it. */
+        }
     }
 
     gb_busy = false;
@@ -517,23 +609,117 @@ barcode_save_last (uint16_t count, barcode_scan_result_t const * p_scan,
     g_last_scan     = *p_scan;
     g_last_result   = result.raw;
     gb_last_by_time = gb_by_time;
+    g_last_number++;
     platform_critical_exit(saved);
 }
 
 /*!
- * @brief Distance along the barcode: the mean of the two wheel counts.
+ * @brief Keep one raw sample and each wheel's movement since the last one
+ * (only while the raw buffer is not locked for sending).
  *
- * @return Encoder counts (0.32 mm each).
+ * @param[in] value  ADC reading.
+ * @param[in] left   Left wheel count.
+ * @param[in] right  Right wheel count.
+ */
+static void
+barcode_raw_add (int32_t value, int32_t left, int32_t right)
+{
+    if ((!gb_raw_locked) && (g_raw_count < RAW_MAX))
+    {
+        packed_barcode_raw_t sample = { .raw = 0u };
+
+        /* Cast: a 12-bit reading. */
+        sample.f.value   = (uint32_t) value;
+        sample.f.d_left  = packed_to_field(packed_clamp_i32(
+            left - g_raw_left, -BARCODE_DELTA_MAX - 1, BARCODE_DELTA_MAX),
+            BARCODE_DELTA_BITS);
+        sample.f.d_right = packed_to_field(packed_clamp_i32(
+            right - g_raw_right, -BARCODE_DELTA_MAX - 1, BARCODE_DELTA_MAX),
+            BARCODE_DELTA_BITS);
+        g_raw[g_raw_count] = sample;
+        g_raw_count++;
+    }
+
+    g_raw_left  = left;
+    g_raw_right = right;
+}
+
+/*!
+ * @brief Is a capture's raw data waiting to be sent?
+ *
+ * @param[out] p_number  Its capture number (as barcode_last_number()).
+ * @param[out] p_count   Its number of samples.
+ *
+ * @return true if one is waiting (locked until barcode_raw_release()).
+ */
+bool
+barcode_raw_ready (uint8_t * p_number, uint16_t * p_count)
+{
+    bool const b_ready = gb_raw_locked;
+
+    if (b_ready)
+    {
+        *p_number = g_raw_number;
+        *p_count  = g_raw_count;
+    }
+
+    return (b_ready);
+}
+
+/*!
+ * @brief The raw samples of the waiting capture. Only valid between
+ * barcode_raw_ready() returning true and barcode_raw_release(): the barcode
+ * task does not write them meanwhile.
+ *
+ * @return The samples.
+ */
+packed_barcode_raw_t const *
+barcode_raw_samples (void)
+{
+    return (g_raw);
+}
+
+/*!
+ * @brief The raw data has been sent (or can't be): free it for the next
+ * capture.
+ */
+void
+barcode_raw_release (void)
+{
+    gb_raw_locked = false;
+}
+
+/*!
+ * @brief Distance the barcode sensor has moved along the barcode.
+ *
+ * The middle of the car moves (left + right) / 2 counts. The sensor sits
+ * BARCODE_SENSOR_LEFT_MM to the left of it, so when the car turns left by
+ * (right - left) x mm_per_count / track radians it moves that angle x the
+ * offset less than the middle (more when turning right). Without this,
+ * the wobble while following stretches and squashes the bars (10 Nov).
+ *
+ * @return Encoder counts (0.31 mm each).
  */
 static int32_t
-barcode_position (void)
+barcode_position (int32_t left, int32_t right)
 {
-    int32_t left;
-    int32_t right;
+    float32_t mm_per_count;
+    float32_t track_mm;
+    float32_t position;
 
-    motion_get_counts(&left, &right);
+    motion_get_calibration(&mm_per_count, &track_mm);
+    /* Casts: counts stay far below 2^24, exact in float. */
+    position = ((float32_t) left + (float32_t) right) * 0.5f;
 
-    return ((left + right) / 2);
+    if (track_mm > 0.0f)
+    {
+        /* Cast: as above. */
+        position -= (BARCODE_SENSOR_LEFT_MM / track_mm)
+                    * (float32_t) (right - left);
+    }
+
+    /* Cast: rounded counts, within the int32_t range. */
+    return ((int32_t) lroundf(position));
 }
 
 /*** end of file ***/

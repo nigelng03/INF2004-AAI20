@@ -11,7 +11,7 @@
 #include "code39.h"
 
 #define SMOOTH_RADIUS    3u       /* Moving average over 7 bins (~2 mm). */
-#define MIN_SPAN         300.0f   /* ADC counts between light and dark.  */
+#define MIN_SPAN         200.0f   /* ADC counts between light and dark.  */
 #define MAX_PEAKS        32u
 #define PEAK_PROMINENCE  0.08f    /* Fractions of the light-dark span.   */
 #define HALF_LEVEL       0.5f
@@ -45,6 +45,10 @@
 #define X100             100.0f
 #define X10              10.0f
 #define HALF             0.5f
+#define POS_BARS         15u      /* Bars in "*letter*".                 */
+#define POS_MAX_PEAKS    18u      /* More: the weakest are dropped first. */
+#define POS_TOLERANCE    0.30f    /* Track runs: F fitted 0.20-0.28.     */
+#define POS_MARGIN       0.08f    /* Next letter was 0.10-0.16 worse.    */
 
 typedef struct
 {
@@ -86,6 +90,11 @@ static void      barcode_scan_choose(uint16_t count, float32_t span,
                                      barcode_scan_result_t * p_result);
 static float32_t barcode_scan_min_near(float32_t position, float32_t half,
                                        uint16_t count);
+static void      barcode_scan_fit_positions(uint16_t peaks,
+                                            barcode_scan_result_t * p_result);
+static float32_t barcode_scan_fit_bars(float32_t const * p_units,
+                                       float32_t const * p_position,
+                                       float32_t * p_size);
 static float32_t barcode_scan_space_score(uint32_t letter, uint32_t dir,
                                           uint16_t count, float32_t span,
                                           float32_t * p_letter_term);
@@ -109,6 +118,7 @@ barcode_scan_decode (uint16_t const * p_bins, uint16_t count,
 
     p_result->letter       = '\0';
     p_result->b_reversed   = false;
+    p_result->b_by_position = false;
     p_result->bar_count    = 0u;
     p_result->strong_peaks = 0u;
     p_result->fit_x100     = 0u;
@@ -161,7 +171,228 @@ barcode_scan_decode (uint16_t const * p_bins, uint16_t count,
         barcode_scan_choose(count, dark - light, p_result);
     }
 
+    if (('\0' == p_result->letter) && (peaks >= POS_BARS))
+    {
+        barcode_scan_fit_positions(peaks, p_result);
+    }
+
     return ('\0' != p_result->letter);
+}
+
+/*!
+ * @brief Fallback when the thick bars can't be told from the thin ones
+ * (on the track at 80 mm/s the thin bars read nearly as dark as the thick
+ * ones, 10 Nov): find the letter from where all 15 bars of "*letter*" are.
+ *
+ * Every run of 15 peaks in a row (up to POS_MAX_PEAKS peaks; the weakest
+ * are dropped first) is compared with every letter's bar centres
+ * (both directions, every wide/narrow ratio), allowing a smooth speed
+ * change (position = a + b x u + c x u^2). The best letter must fit within
+ * POS_TOLERANCE narrow units and beat every other letter by POS_MARGIN.
+ *
+ * @param[in]     peaks     Peaks found in g_peaks.
+ * @param[in,out] p_result  Filled in if a letter is accepted.
+ */
+static void
+barcode_scan_fit_positions (uint16_t peaks, barcode_scan_result_t * p_result)
+{
+    float32_t position[MAX_PEAKS];
+    float32_t height[MAX_PEAKS];
+    float32_t centre[ELEMENTS];
+    uint8_t   info[ELEMENTS];
+    float32_t units[POS_BARS];
+    float32_t best      = NO_SCORE;
+    float32_t second    = NO_SCORE;
+    float32_t best_size = 0.0f;
+    uint32_t  best_letter = 0u;
+    bool      b_best_rev  = false;
+    uint32_t  kept        = peaks;
+
+    for (uint32_t index = 0u; index < kept; index++)
+    {
+        position[index] = g_peaks[index].position;
+        height[index]   = g_peaks[index].height;
+    }
+
+    while (kept > POS_MAX_PEAKS)          /* Drop the weakest blips. */
+    {
+        uint32_t weakest = 0u;
+
+        for (uint32_t index = 1u; index < kept; index++)
+        {
+            weakest = (height[index] < height[weakest]) ? index : weakest;
+        }
+
+        for (uint32_t index = weakest; (index + 1u) < kept; index++)
+        {
+            position[index] = position[index + 1u];
+            height[index]   = height[index + 1u];
+        }
+
+        kept--;
+    }
+
+    for (uint32_t letter = 0u; letter < LETTERS; letter++)
+    {
+        float32_t letter_best = NO_SCORE;
+        float32_t letter_size = 0.0f;
+        bool      b_rev       = false;
+
+        for (uint32_t dir = 0u; dir < DIRECTIONS; dir++)
+        {
+            for (uint32_t ratio = RATIO_FIRST_X10; ratio <= RATIO_LAST_X10;
+                 ratio++)
+            {
+                uint32_t  bar = 0u;
+                float32_t size;
+                float32_t error;
+
+                /* Casts: 'A' + 0..25 is a letter; ratio 22..36 tenths. */
+                barcode_scan_layout((char) ('A' + letter),
+                                    (float32_t) ratio / RATIO_SCALE,
+                                    (1u == dir), centre, info);
+
+                for (uint32_t element = 0u; element < ELEMENTS; element++)
+                {
+                    if ((0u != (info[element] & INFO_BAR)) && (bar < POS_BARS))
+                    {
+                        units[bar] = centre[element];
+                        bar++;
+                    }
+                }
+
+                /* Every run of 15 peaks in a row: a line or tile edge
+                 * just before or after the barcode adds a peak (10 Nov).
+                 */
+                for (uint32_t first = 0u; (first + POS_BARS) <= kept;
+                     first++)
+                {
+                    error = barcode_scan_fit_bars(units, &position[first],
+                                                  &size);
+
+                    if (error < letter_best)
+                    {
+                        letter_best = error;
+                        letter_size = size;
+                        b_rev       = (1u == dir);
+                    }
+                }
+            }
+        }
+
+        if (letter_best < best)
+        {
+            second      = best;
+            best        = letter_best;
+            best_size   = letter_size;
+            best_letter = letter;
+            b_best_rev  = b_rev;
+        }
+        else if (letter_best < second)
+        {
+            second = letter_best;
+        }
+        else
+        {
+            /* Not among the two best. */
+        }
+    }
+
+    if ((best <= POS_TOLERANCE) && ((second - best) >= POS_MARGIN))
+    {
+        /* Casts: 'A' + 0..25; fit and width are small positive values. */
+        p_result->letter     = (char) ('A' + best_letter);
+        p_result->b_reversed = b_best_rev;
+        p_result->b_by_position = true;
+        /* Casts: as above. */
+        p_result->fit_x100   = (uint16_t) ((best * X100) + HALF);
+        p_result->narrow_x10 = (uint16_t) ((best_size * X10) + HALF);
+    }
+}
+
+/*!
+ * @brief Least-squares fit of measured bar positions to expected centres:
+ * position = a + b x u + c x u^2 (u = centre minus the mean centre).
+ *
+ * @param[in]  p_units     POS_BARS expected centres (narrow units).
+ * @param[in]  p_position  POS_BARS measured positions (bins).
+ * @param[out] p_size      b: bins per narrow unit in the middle.
+ *
+ * @return RMS error in narrow units (NO_SCORE if the fit is not sensible).
+ */
+static float32_t
+barcode_scan_fit_bars (float32_t const * p_units,
+                       float32_t const * p_position, float32_t * p_size)
+{
+    float32_t mean    = 0.0f;
+    float32_t sum_x2  = 0.0f;
+    float32_t sum_x3  = 0.0f;
+    float32_t sum_x4  = 0.0f;
+    float32_t sum_p   = 0.0f;
+    float32_t sum_xp  = 0.0f;
+    float32_t sum_x2p = 0.0f;
+    float32_t sum     = 0.0f;
+    float32_t minor;
+    float32_t det;
+    float32_t coef_a;
+    float32_t coef_b;
+    float32_t coef_c;
+    float32_t result = NO_SCORE;
+
+    for (uint32_t index = 0u; index < POS_BARS; index++)
+    {
+        mean += p_units[index] / POS_BARS;
+    }
+
+    for (uint32_t index = 0u; index < POS_BARS; index++)
+    {
+        float32_t const offset = p_units[index] - mean;
+
+        sum_x2  += offset * offset;
+        sum_x3  += offset * offset * offset;
+        sum_x4  += offset * offset * offset * offset;
+        sum_p   += p_position[index];
+        sum_xp  += offset * p_position[index];
+        sum_x2p += offset * offset * p_position[index];
+    }
+
+    /* Normal equations with sum(offset) = 0 and n = POS_BARS:
+     *   [n 0 x2; 0 x2 x3; x2 x3 x4] [a b c] = [p xp x2p]
+     * solved by Cramer's rule.
+     */
+    minor   = (sum_x2 * sum_x4) - (sum_x3 * sum_x3);
+    det     = (POS_BARS * minor) - (sum_x2 * sum_x2 * sum_x2);
+    *p_size = 0.0f;
+
+    if (fabsf(det) > 0.0f)
+    {
+        coef_a = ((sum_p * minor)
+                  + (sum_x2 * ((sum_xp * sum_x3) - (sum_x2 * sum_x2p))))
+                 / det;
+        coef_b = ((POS_BARS * ((sum_xp * sum_x4) - (sum_x3 * sum_x2p)))
+                  + (sum_x2 * ((sum_x3 * sum_p) - (sum_x2 * sum_xp)))) / det;
+        coef_c = ((POS_BARS * ((sum_x2 * sum_x2p) - (sum_x3 * sum_xp)))
+                  - (sum_x2 * sum_x2 * sum_p)) / det;
+
+        for (uint32_t index = 0u; index < POS_BARS; index++)
+        {
+            float32_t const offset = p_units[index] - mean;
+            float32_t const error = p_position[index]
+                                    - (coef_a + (coef_b * offset)
+                                       + (coef_c * offset * offset));
+
+            sum += error * error;
+        }
+
+        *p_size = coef_b;
+
+        if ((coef_b >= MIN_NARROW_BINS) && (coef_b <= MAX_NARROW_BINS))
+        {
+            result = sqrtf(sum / POS_BARS) / coef_b;
+        }
+    }
+
+    return (result);
 }
 
 /*!

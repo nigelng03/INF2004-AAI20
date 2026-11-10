@@ -632,7 +632,8 @@ imu_process (imu_state_t * p_state, float32_t const * p_accel,
                             fabsf(p_state->yaw_rate) < HUMP_MAX_YAW_DPS,
                             b_steady);
 
-    if (0u != hump.f.valid)
+    if ((0u != hump.f.valid)
+        && ((hump.f.length_4mm * 4u) >= HUMP_LIFT_MIN_LENGTH_MM))
     {
         imu_post(EVT_HUMP, hump.raw);    /* A side ramp under one wheel. */
     }

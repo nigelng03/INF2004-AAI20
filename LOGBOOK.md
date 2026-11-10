@@ -1,5 +1,65 @@
 # Logbook
 
+## 2026-11-10 — Track day: live WiFi view, barcode F, sharp curve, obstacle bypass
+
+All of this was tuned on the real track with the car unplugged, from the new live
+dashboard (`tools/live.py`, logs in `logs/<date_time>/`).
+
+**Live view over WiFi.** New binary MQTT frames (minimum-bit, host-tested, decoded in
+`tools/decode_frames.py`): `.../f` live frame at 20 Hz (16 bytes: raw IR x3, line
+error, speeds, distance, roll/lift, obstacle), `.../bc` each barcode capture in 12-bit
+parts, `.../br` its raw 2 ms samples with both wheels' count deltas (20 bits each,
+`packed_barcode_raw_t`). WiFi power saving is off (it held messages back for seconds).
+Events are sent at QoS 1 (a WiFi blip lost an OBSTACLE event).
+
+**Barcode.** The track sheet is `*F*` (photo). Findings, in order:
+- Contrast is high on the track (white ~400, bars 2600-4000), so the trigger was never
+  the problem. Lowering `BARCODE_TRIGGER` to 400 made the foam (reads up to ~1100)
+  start captures that never ended and kept the car in barcode mode (slow, half
+  steering, no search) - it then failed the curve. Back to 700, and a capture now always
+  ends after the 1024 bins or `BARCODE_MAX_MS` (8 s).
+- The car lost the line over the barcode and its search spin swept the sensor across
+  the bars. While a capture is running: `BARCODE_SPEED_MM_S` 80 (was 120), steering x
+  `BARCODE_STEER_FACTOR` 0.5, and a lost line is crossed straight (search afterwards).
+- At 80 mm/s the thin bars read nearly as dark as the thick ones, so the thick-bar
+  decoder can't pick its 6 bars. New fallback in `barcode_scan.c`: fit every letter's 15
+  bar centres (both directions, ratio 2.2-3.6, quadratic speed change) to every run of
+  15 peaks in a row; accept within 0.30 narrow units and 0.08 better than any other
+  letter. Track runs: F at 0.20/0.20/0.28, next letter 0.30-0.38. Not used on captures
+  binned by time (a held car read noise as 'O'). Real track capture added as a host
+  test (`g_track_f`). Result on the car: **F on every run** (4/4, then 2/2).
+- A turn correction for the sensor's offset from the axle centre
+  (`BARCODE_SENSOR_LEFT_MM`) was added but left at 0: replaying raw captures with
+  offsets -60..120 mm did not help (the spin was the cause).
+- Two short beeps while driving: high = hump, low = barcode not decoded; one short
+  high beep = letter read.
+
+**Humps.** ~25 false "HUMP" beeps while idle/handled: side-ramp events now need 20 mm
+of wheel travel (`HUMP_LIFT_MIN_LENGTH_MM`).
+
+**Sharp curve.** In the circle the error sat at -14/15 with full steering and the line
+slid out. `SHARP_CORNER_START` 0.6 / `SHARP_CORNER_MIN` 0.5: slow down only above 60 %
+error (to half speed at full error), steering unchanged. The car then held the circle.
+(See docs/tuning_history.md.)
+
+**Obstacle bypass** (first real runs; side choice was right every time):
+- A 10 x 10 cm obstacle scanned as 32 cm wide and the square detour went 33 cm out and
+  48 cm on, then off the mat (it took the mat edge, all sensors ~4000, for the line).
+  `OBSTACLE_BEAM_HALF_DEG` 0 -> 15 (now reads 10 cm wide), `BYPASS_MARGIN_MM` 100 -> 50
+  (40 felt too tight), `OBSTACLE_DEPTH_MM` 200 -> 120. 45 deg diagonal turns were tried
+  (`BYPASS_ANGLE_DEG`) but the team prefers 90.
+- Turns at 120 mm/s spun ~190 deg/s and slid past 90 on the foam:
+  `BYPASS_TURN_SPEED_MM_S` 60.
+- A remote STOP was ignored for 6 s during the bypass (the STOP event waits in the
+  queue behind the blocking move): telemetry now calls `controller_request_stop()`,
+  which aborts any move at once.
+- After the bypass the blind 90 deg turn left both sensors beside the line, and the line
+  crossing had started a barcode capture (slow mode again). Now the last turn is
+  `motion_turn_until()` the line is seen (45-120 deg), and `barcode_cancel()` drops the
+  capture when the bypass ends. Flashed, not yet run.
+
+156 host checks, 0 BARR-C findings, clean build.
+
 ## 2026-11-05 â€” Box beside the bottle, on the car
 
 New firmware on the car. Bottle alone: 22 cm, both sides open, LEFT (smaller move).

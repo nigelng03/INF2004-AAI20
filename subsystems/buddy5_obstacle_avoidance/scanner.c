@@ -4,6 +4,7 @@
  * and the bypass manoeuvre.
  */
 
+#include <math.h>
 #include <stddef.h>
 #include "scanner.h"
 #include "FreeRTOS.h"
@@ -38,7 +39,7 @@
 #define SAMPLE_GAP_MS       40u
 #define LINE_SEEN_LEVEL     7u        /* LINE_SEEN 0.45 of 15.          */
 #define CM_TO_MM            10.0f
-#define QUARTER_TURN_DEG    90.0f
+#define DEG_TO_RAD          0.017453293f
 #define SCANNER_STACK_WORDS 1024u
 
 static volatile uint32_t     g_status;       /* packed_obstacle_status_t. */
@@ -295,40 +296,59 @@ scanner_bypass (packed_obstacle_profile_t const * p_profile,
     float32_t past    = (p_profile->f.distance_cm * CM_TO_MM)
                         + OBSTACLE_DEPTH_MM + BYPASS_MARGIN_MM;
     float32_t speed   = BYPASS_SPEED_MM_S;
+    float32_t turn_speed = BYPASS_TURN_SPEED_MM_S;
+    /* Out and back at BYPASS_ANGLE_DEG (45 by default, not 90: 10 Nov the
+     * square detour went far off the track). The diagonal reaches the
+     * sideways offset while also moving forward that much / tan(angle).
+     */
+    float32_t angle   = BYPASS_ANGLE_DEG;
+    float32_t sine    = sinf(angle * DEG_TO_RAD);
+    float32_t ahead   = fmaxf(past - (offset * (cosf(angle * DEG_TO_RAD)
+                                                / sine)), 0.0f);
     bool      b_ok;
 
-    b_ok = motion_turn(QUARTER_TURN_DEG * side, speed, p_abort);
+    b_ok = motion_turn(angle * side, turn_speed, p_abort);
 
     if (b_ok)
     {
-        b_ok = motion_drive_distance(offset, speed, p_abort);
+        b_ok = motion_drive_distance(offset / sine, speed, p_abort);
     }
 
     if (b_ok)
     {
-        b_ok = motion_turn(-QUARTER_TURN_DEG * side, speed, p_abort);
+        b_ok = motion_turn(-angle * side, turn_speed, p_abort);
     }
 
     if (b_ok)
     {
-        b_ok = motion_drive_distance(past, speed, p_abort);
+        b_ok = motion_drive_distance(ahead, speed, p_abort);
     }
 
     if (b_ok)
     {
-        b_ok = motion_turn(-QUARTER_TURN_DEG * side, speed, p_abort);
+        b_ok = motion_turn(-angle * side, turn_speed, p_abort);
     }
 
     if (b_ok)
     {
         b_ok = motion_drive_until(scanner_line_seen, speed,
-                                  offset + REACQUIRE_MAX_MM, p_abort);
+                                  (offset + REACQUIRE_MAX_MM) / sine,
+                                  p_abort);
     }
 
     if (b_ok)
     {
+        /* The sensors are SENSOR_TO_AXLE_MM ahead of the axle along the
+         * heading, so driving that far puts the axle on the line at any
+         * angle; then turn back until the sensors find the line (a fixed
+         * turn left them beside it, 10 Nov). Not found by the end of the
+         * turn: still return true, the line search takes over.
+         */
         (void) motion_drive_distance(SENSOR_TO_AXLE_MM, speed, p_abort);
-        b_ok = motion_turn(QUARTER_TURN_DEG * side, speed, p_abort);
+        (void) motion_turn_until(BYPASS_ALIGN_MAX_DEG * side,
+                                 BYPASS_ALIGN_MIN_DEG * (angle / 90.0f),
+                                 turn_speed, scanner_line_seen, p_abort);
+        b_ok = (NULL == p_abort) || (!p_abort());
     }
 
     return (b_ok);

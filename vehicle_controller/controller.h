@@ -21,6 +21,7 @@
 
 void                       controller_init(void);
 void                       controller_start_task(void);
+void                       controller_request_stop(void);
 bool                       controller_post_event(
                                packed_controller_event_t event);
 bool                       controller_post_event_wait(

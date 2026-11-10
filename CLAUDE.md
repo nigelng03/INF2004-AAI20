@@ -28,7 +28,7 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
 4. Flash (car on USB): `sh tools/build.sh flash`. If the Pico runs something without
    USB reset support, hold BOOTSEL while plugging in and copy the .uf2 to the RPI-RP2 drive.
 5. PC unit tests (no hardware; needs any gcc, e.g. MSYS2 on Windows):
-   `sh tests/host/run_host_tests.sh`, which must print `0 failed` (124 checks) and
+   `sh tests/host/run_host_tests.sh`, which must print `0 failed` (156 checks) and
    `0 finding(s)` from the BARR-C scan (`tools/barr_check.py`, needs Python 3).
 6. Python tools (optional): `python -m pip install --user pyserial paho-mqtt amqtt`
    - `python tools/console.py s`: status snapshot from the running car over USB
@@ -60,6 +60,15 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
      One high beep = decoded, two low beeps = looked like a barcode but did not decode.
      Then `console.py b` shows what was seen.
    - `python tools/decode_frames.py live <broker-ip>`: decode the car's MQTT frames.
+   - **`python tools/live.py`** (2026-11-10): live wireless dashboard over WiFi/MQTT, no
+     USB needed. Shows state, raw IR sensors, line error, wheel speeds, roll/lift,
+     obstacle distance (20 Hz `.../f` frame), a `BARCODES READ:` line and the event list.
+     Keys: `g` START, space STOP (aborts any move at once), `q` quit. Everything is saved
+     in `logs/<date_time>/` (git-ignored): `live.csv`, `events.txt`, every barcode
+     capture (`barcode_*_<letter>.txt`, same format as `console.py dump`) and its raw
+     2 ms samples with both wheel counts (`barcode_*_raw.csv`). Needs the broker running
+     and `wifi_secrets.h` (step 7). This is how the 2026-11-10 tuning was done: run the
+     car unplugged, then read the logs.
 7. WiFi/MQTT (optional): copy `subsystems/buddy1_wifi_telemetry/wifi_secrets_example.h`
    to `wifi_secrets.h` in the same folder (it is **git-ignored: never commit it**), and
    fill in a **2.4 GHz WPA2-Personal phone hotspot** (SIT-WIFI won't work) and the IP
@@ -120,27 +129,48 @@ code is in `motion.c`). Splitting more into `drivers/` is fine, but keep it buil
   red stopped. Double high beep = hump or side ramp (one 300 ms beep when IDLE).
 - Calibrations are stored in flash on the car: reflashing keeps them.
 
-## Status (2026-11-03)
+## Status (2026-11-10)
 Verified on the car: line following on the full figure-8 track incl. X-crossings,
 obstacle stop (5/5), off-track stop, bounded line search, IMU (1.00 g, axes), motor
 check, flash-stored calibration, WiFi + MQTT both directions (14-byte telemetry at 2 Hz,
 1-byte commands).
+2026-11-10 on the real track (details: LOGBOOK.md):
+- **Barcode**: the track's `*F*` sheet reads **F on every GP20 run** (4/4, then 2/2)
+  at 80 mm/s, via the new 15-bar position fallback in `barcode_scan.c`. A-D sheets
+  were not available, so the junction turn after A/B/C/D is still untested.
+- **Sharp curve (the circle)**: completes it with the sharp-corner slowdown.
+- **Obstacle bypass**: detects (10 cm obstacle reads 10 cm wide with
+  `OBSTACLE_BEAM_HALF_DEG 15`), picks the side, drives round (~21 cm sideways) and
+  finds the line again. Last change (turn back *until the line is seen*, cancel the
+  barcode capture after the bypass) is flashed but not yet run.
+- Motion calibration passed on the car (0.3097 mm/count, effective track 73.2 mm).
 
 ## Open decisions / next work
 1. **RTOS choice**: the team README says **µT-Kernel**; this branch uses **FreeRTOS**
    (Lab 5). Confirm which the course/team requires before building more.
-2. **Barcodes**: the analog decoder (2026-11-04) is tested on the PC (all of A-Z, both
-   directions, simulated blur, and a real recording of the `Y` sheet) but not yet on the
-   car. Cables: the barcode sensor must be on **Grove 5** and the right line sensor on
-   **Grove 7** (see `docs/pin_layout.md`). Check which side of the line the track's
-   barcodes are on (the sensor is on the car's left). Confirm the A-D table.
-3. **Motion self-calibration spin step** has not passed yet (TRACK_WIDTH is the 120 mm
-   default), so obstacle **bypass is disabled** until it does (the car just pauses).
-4. Check that false hump detections are gone after the latest fix.
+2. **Barcodes**: test an **A/B/C/D** sheet on the track (only F was available): the
+   letter must read and the car must turn at the next junction (`SENSOR_TO_AXLE_MM`
+   140 is a guess; the junction turn uses `TURN_SPEED_MM_S` 120, which overshot 90 deg
+   in the bypass, see item 6). Cables: barcode sensor on **Grove 5**, right line
+   sensor on **Grove 7**. Confirm the A-D table.
+3. **Obstacle bypass**: run the latest version (align-until-line, barcode cancel);
+   tune `BYPASS_MARGIN_MM` (50), `OBSTACLE_DEPTH_MM` (120), `BYPASS_TURN_SPEED_MM_S`
+   (60) one at a time. "Reverse and reattempt" is not done.
+4. Humps/side ramp: `HUMP_TRACK_MM` is still 0, so the height uses the motion
+   calibration's *effective* track (73.2 mm), not the real tyre spacing: measure tyre
+   centre to tyre centre and set it. Events now need 20 mm of wheel travel (no more
+   beeps when the car is picked up). A 54 mm "hump" was still logged once while
+   driving: check with `console.py imu` over the ramp.
    Side ramp (one wheel, 2026-11-04): lift = track x tan|roll|. Read 11 mm on a test
    drive over the team's ramp (9.2-9.7 mm by hand).
    Uses the motion track width, still the 120 mm DEFAULT until the spin step passes:
    measure tyre centre to tyre centre and set `HUMP_TRACK_MM`. Thresholds
    (`HUMP_LIFT_*`, `HUMP_STEADY_DEG`) come from hand pushes only; check them with a
    `console.py imu` recording while the car drives itself over the ramp.
-5. Corners: the line occasionally slips out in tight corners (recovers via the search).
+5. Line following: the middle sensor rarely sees the line on this track (median 164,
+   white) and the car flips FOLLOW/LOST often; try a line calibration (GP21) on the
+   track itself.
+6. Turns overshoot at 120 mm/s on the foam (bypass now turns at 60). The barcode
+   junction turn and U-turn still use 120.
+7. Darius's local work after 2026-11-05 (e.g. `console.py turn`) was not on GitHub
+   when this branch was made: merge it with `feature/track-tuning-2026-11-10`.

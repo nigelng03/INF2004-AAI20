@@ -90,6 +90,7 @@ static uint8_t host_load_scan(obstacle_profile_point_t * p_points,
 static void    host_test_motion_calc(void);
 static void    host_test_line(void);
 static void    host_test_frames(void);
+static void    host_test_live_frames(void);
 static void    host_test_packing(void);
 
 #define CHECK(COND) host_check((COND), #COND, __LINE__)
@@ -114,6 +115,7 @@ main (void)
         {"motion calc", host_test_motion_calc},
         {"line logic", host_test_line},
         {"frames", host_test_frames},
+        {"live frames", host_test_live_frames},
         {"packing", host_test_packing}
     };
 
@@ -491,6 +493,108 @@ static uint16_t const g_drive_y[] =
     870u, 862u, 863u
 };
 
+/* A GP20 run over the track's "F" barcode at 80 mm/s (2026-11-10, sent
+ * over WiFi): the thin bars read nearly as dark as the thick ones, so only
+ * the bar-position fallback decodes it.
+ */
+static uint16_t const g_track_f[] =
+{
+    431u, 421u, 444u, 448u, 415u, 425u, 442u, 402u, 436u, 425u, 410u,
+    415u, 409u, 428u, 398u, 401u, 400u, 406u, 446u, 443u, 451u, 445u,
+    424u, 453u, 424u, 412u, 435u, 440u, 441u, 450u, 455u, 435u, 456u,
+    424u, 449u, 461u, 428u, 464u, 458u, 432u, 457u, 462u, 442u, 445u,
+    464u, 420u, 483u, 491u, 518u, 523u, 530u, 501u, 507u, 488u, 478u,
+    498u, 460u, 469u, 475u, 451u, 480u, 458u, 451u, 428u, 434u, 472u,
+    434u, 454u, 418u, 454u, 444u, 465u, 414u, 458u, 430u, 436u, 443u,
+    431u, 429u, 459u, 456u, 463u, 442u, 456u, 466u, 419u, 455u, 463u,
+    449u, 478u, 491u, 520u, 512u, 538u, 536u, 537u, 547u, 590u, 621u,
+    617u, 664u, 724u, 771u, 808u, 793u, 828u, 798u, 834u, 798u, 806u,
+    765u, 795u, 761u, 772u, 768u, 773u, 761u, 797u, 808u, 803u, 828u,
+    830u, 828u, 819u, 849u, 853u, 854u, 811u, 896u, 668u, 634u, 577u,
+    529u, 924u, 1829u, 2641u, 2248u, 2136u, 2190u, 2334u, 2500u, 2559u, 2585u,
+    2628u, 2658u, 2724u, 2803u, 2866u, 3008u, 3161u, 3233u, 3308u, 3377u, 3433u,
+    3553u, 3656u, 3740u, 3764u, 3790u, 3752u, 3662u, 3564u, 3455u, 3492u, 3602u,
+    3632u, 3642u, 3635u, 3487u, 3435u, 3218u, 2872u, 2044u, 1011u, 889u, 719u,
+    645u, 628u, 540u, 520u, 494u, 511u, 487u, 455u, 475u, 448u, 431u,
+    453u, 436u, 440u, 439u, 419u, 414u, 445u, 424u, 430u, 451u, 451u,
+    437u, 440u, 443u, 418u, 439u, 457u, 453u, 476u, 471u, 442u, 469u,
+    494u, 469u, 502u, 524u, 546u, 600u, 634u, 696u, 778u, 856u, 959u,
+    1071u, 1192u, 1300u, 1425u, 1644u, 1917u, 2135u, 2285u, 2296u, 2306u, 2275u,
+    2277u, 2139u, 1878u, 1598u, 1463u, 1349u, 1219u, 1104u, 977u, 932u, 869u,
+    825u, 773u, 757u, 780u, 810u, 771u, 791u, 835u, 823u, 922u, 963u,
+    1014u, 1085u, 1158u, 1265u, 1420u, 1620u, 1964u, 2222u, 2381u, 2538u, 2751u,
+    2908u, 2977u, 3047u, 3091u, 3184u, 3213u, 3201u, 3181u, 3217u, 3229u, 3267u,
+    3232u, 3238u, 3271u, 3337u, 3360u, 3325u, 3289u, 3279u, 3320u, 3337u, 3309u,
+    3287u, 3321u, 3360u, 3366u, 3377u, 3400u, 3425u, 3456u, 3480u, 3488u, 3518u,
+    3524u, 3495u, 3535u, 3554u, 3542u, 3493u, 3284u, 3052u, 3003u, 2958u, 2733u,
+    2535u, 2420u, 2412u, 2396u, 2250u, 2014u, 1913u, 2082u, 2210u, 1874u, 1701u,
+    1902u, 2228u, 2347u, 2256u, 2155u, 2274u, 2603u, 2753u, 2791u, 2888u, 3047u,
+    3242u, 3292u, 3377u, 3524u, 3671u, 3762u, 3838u, 3862u, 3886u, 3951u, 3954u,
+    3970u, 4013u, 3999u, 4008u, 4012u, 4008u, 4004u, 4011u, 4018u, 4012u, 4023u,
+    3995u, 4041u, 4007u, 4007u, 4001u, 4006u, 4044u, 4012u, 4012u, 4035u, 4001u,
+    4015u, 4023u, 4030u, 3986u, 4011u, 4013u, 3982u, 3976u, 3976u, 4003u, 3965u,
+    3978u, 3968u, 3933u, 3903u, 3792u, 3713u, 3696u, 3683u, 3675u, 3650u, 3662u,
+    3661u, 3649u, 3614u, 3535u, 3541u, 3475u, 3390u, 3301u, 3282u, 3253u, 3238u,
+    3288u, 3355u, 3418u, 3441u, 3477u, 3470u, 3475u, 3511u, 3553u, 3584u, 3594u,
+    3614u, 3704u, 3783u, 3841u, 3880u, 3901u, 3911u, 3867u, 3826u, 3760u, 3714u,
+    3715u, 3686u, 3685u, 3529u, 2981u, 2225u, 1423u, 1153u, 1041u, 1028u, 1010u,
+    932u, 896u, 926u, 998u, 1017u, 990u, 1022u, 1095u, 1174u, 1270u, 1312u,
+    1483u, 1867u, 2296u, 2506u, 2646u, 2838u, 2991u, 3084u, 3102u, 2966u, 2791u,
+    2650u, 2618u, 2503u, 2338u, 2092u, 1874u, 1684u, 1551u, 1384u, 1280u, 1240u,
+    1207u, 1172u, 1136u, 1104u, 1094u, 1083u, 1142u, 1259u, 1342u, 1365u, 1385u,
+    1484u, 1750u, 2064u, 2231u, 2357u, 2483u, 2755u, 2931u, 3158u, 3293u, 3449u,
+    3630u, 3694u, 3778u, 3732u, 3759u, 3822u, 3914u, 3889u, 3870u, 3886u, 3954u,
+    3981u, 3983u, 3978u, 3986u, 4017u, 4027u, 4018u, 4017u, 4034u, 4043u, 4047u,
+    4049u, 4062u, 4045u, 4024u, 4018u, 4048u, 4049u, 4037u, 4042u, 4035u, 4040u,
+    4049u, 4043u, 4029u, 4013u, 4029u, 4023u, 3974u, 3929u, 3837u, 3757u, 3768u,
+    3753u, 3743u, 3728u, 3698u, 3682u, 3669u, 3626u, 3568u, 3511u, 3372u, 3275u,
+    3198u, 3172u, 3208u, 3254u, 3352u, 3420u, 3437u, 3445u, 3478u, 3497u, 3524u,
+    3526u, 3522u, 3569u, 3571u, 3620u, 3692u, 3776u, 3828u, 3896u, 3898u, 3940u,
+    3965u, 3993u, 4008u, 4008u, 4005u, 4010u, 4019u, 4022u, 4027u, 4012u, 4037u,
+    4021u, 4015u, 4038u, 4043u, 4058u, 4036u, 4030u, 4061u, 4050u, 4066u, 4050u,
+    4058u, 4049u, 4048u, 4053u, 4061u, 4042u, 4043u, 4043u, 4040u, 4038u, 4033u,
+    4046u, 4030u, 4036u, 4021u, 3979u, 3993u, 3922u, 3857u, 3783u, 3764u, 3735u,
+    3731u, 3737u, 3723u, 3702u, 3667u, 3642u, 3647u, 3576u, 3483u, 3396u, 3316u,
+    3242u, 3219u, 3181u, 3150u, 3165u, 3133u, 3110u, 3099u, 3084u, 3031u, 3018u,
+    2951u, 2899u, 2865u, 2804u, 2767u, 2762u, 2724u, 2704u, 2695u, 2677u, 2638u,
+    2644u, 2647u, 2603u, 2607u, 2610u, 2611u, 2607u, 2603u, 2592u, 2605u, 2569u,
+    2589u, 2587u, 2570u, 2607u, 2666u, 2728u, 2830u, 2932u, 3042u, 3081u, 3140u,
+    3250u, 3287u, 3357u, 3434u, 3479u, 3525u, 3584u, 3643u, 3745u, 3838u, 3856u,
+    3874u, 3889u, 3853u, 3775u, 3717u, 3678u, 3670u, 3661u, 3638u, 3585u, 3573u,
+    3541u, 3568u, 3513u, 3450u, 3360u, 3303u, 3262u, 3282u, 3281u, 3352u, 3415u,
+    3479u, 3509u, 3514u, 3542u, 3538u, 3563u, 3564u, 3585u, 3586u, 3627u, 3693u,
+    3782u, 3861u, 3878u, 3898u, 3893u, 3850u, 3777u, 3686u, 3699u, 3678u, 3638u,
+    3584u, 3529u, 3498u, 3421u, 3405u, 3379u, 3314u, 3241u, 3164u, 3102u, 3116u,
+    3112u, 3158u, 3249u, 3348u, 3409u, 3432u, 3460u, 3474u, 3512u, 3517u, 3553u,
+    3566u, 3587u, 3644u, 3680u, 3784u, 3840u, 3875u, 3883u, 3903u, 3881u, 3833u,
+    3753u, 3707u, 3692u, 3672u, 3649u, 3603u, 3603u, 3565u, 3510u, 3474u, 3391u,
+    3270u, 3181u, 3122u, 3110u, 3064u, 3090u, 3091u, 3088u, 3109u, 3098u, 3124u,
+    3133u, 3133u, 3109u, 3130u, 3131u, 3147u, 3133u, 3134u, 3135u, 3125u, 3127u,
+    3128u, 3140u, 3134u, 3168u, 3123u, 3165u, 3171u, 3151u, 3157u, 3148u, 3136u,
+    3160u, 3149u, 3135u, 3154u, 3176u, 3176u, 3176u, 3213u, 3243u, 3347u, 3416u,
+    3465u, 3473u, 3472u, 3490u, 3513u, 3529u, 3556u, 3561u, 3606u, 3685u, 3811u,
+    3866u, 3913u, 3921u, 3921u, 3892u, 3834u, 3759u, 3735u, 3691u, 3680u, 3622u,
+    3591u, 3528u, 3485u, 3427u, 3342u, 3293u, 3200u, 3132u, 3108u, 3100u, 3150u,
+    3258u, 3359u, 3428u, 3463u, 3495u, 3525u, 3547u, 3583u, 3615u, 3637u, 3673u,
+    3768u, 3834u, 3879u, 3959u, 3970u, 3998u, 4010u, 4040u, 4032u, 4054u, 4062u,
+    4053u, 4053u, 4050u, 4040u, 4045u, 4045u, 4050u, 4032u, 4063u, 4042u, 4051u,
+    4051u, 4061u, 4052u, 4064u, 4029u, 4033u, 4039u, 4052u, 4051u, 4059u, 4024u,
+    4062u, 4055u, 4061u, 4049u, 4014u, 4041u, 4011u, 3998u, 3971u, 3950u, 3886u,
+    3825u, 3764u, 3728u, 3700u, 3661u, 3639u, 3591u, 3551u, 3490u, 3463u, 3383u,
+    3274u, 3177u, 3106u, 3046u, 3057u, 3061u, 3131u, 3237u, 3278u, 3304u, 3364u,
+    3399u, 3450u, 3510u, 3523u, 3550u, 3591u, 3682u, 3761u, 3865u, 3904u, 3963u,
+    3982u, 4012u, 4009u, 4044u, 4046u, 4024u, 4038u, 4025u, 4014u, 4025u, 4006u,
+    4021u, 4018u, 4027u, 4030u, 4021u, 4027u, 4028u, 4036u, 4043u, 4035u, 4036u,
+    4018u, 4019u, 4002u, 4016u, 4007u, 4025u, 4008u, 4026u, 4028u, 3998u, 4003u,
+    4014u, 4012u, 3999u, 3988u, 3960u, 3904u, 3847u, 3757u, 3712u, 3710u, 3663u,
+    3642u, 3602u, 3559u, 3509u, 3462u, 3438u, 3352u, 3217u, 3146u, 3084u, 3021u,
+    3032u, 3085u, 3154u, 3237u, 3314u, 3346u, 3366u, 3399u, 3446u, 3493u, 3533u,
+    3555u, 3580u, 3644u, 3714u, 3810u, 3862u, 3922u, 3940u, 3902u, 3855u, 3784u,
+    3748u, 3738u, 3704u, 3636u, 3573u, 3530u, 3458u, 3412u, 3316u, 3204u, 3128u,
+    3005u, 2915u, 2834u, 2801u, 2806u, 2844u, 2839u, 2850u, 2857u, 2885u, 2887u,
+    2913u
+};
+
 /* The same for the "A" sheet (larger print, narrow 4.4 mm). */
 static uint16_t const g_drive_a[] =
 {
@@ -667,6 +771,9 @@ host_test_barcode_scan (void)
     CHECK(barcode_scan_decode(g_drive_a,
                               sizeof(g_drive_a) / sizeof(g_drive_a[0]),
                               &result) && ('A' == result.letter));
+    CHECK(barcode_scan_decode(g_track_f,
+                              sizeof(g_track_f) / sizeof(g_track_f[0]),
+                              &result) && ('F' == result.letter));
     CHECK((!barcode_scan_decode(g_real_a,
                                 sizeof(g_real_a) / sizeof(g_real_a[0]),
                                 &result))
@@ -1530,6 +1637,130 @@ host_test_frames (void)
     CHECK(!frame_unpack_command(&byte, 1u, &command));      /* Bad nav.  */
     byte = 0u;
     CHECK(!frame_unpack_command(&byte, 1u, &command));      /* No command. */
+}
+
+/*!
+ * @brief The live frame and the barcode capture parts (tools/live.py).
+ */
+static void
+host_test_live_frames (void)
+{
+    frame_live_t live =
+    {
+        .seq = 7u, .state = STATE_FOLLOW, .ir_edge = 4095u,
+        .ir_center = 1234u, .ir_outer = 5000u, .line_error = -7,
+        .line_lost = false, .crossing = true, .barcode_busy = true,
+        .speed_left = -150, .speed_right = 2000, .distance_mm = 65535u,
+        .roll_10th_deg = -512, .lift_10th_mm = 600u, .steady = true,
+        .obstacle_cm = 25u
+    };
+    frame_barcode_header_t header =
+    {
+        .capture = 33u, .part = 2u, .parts = 3u, .count = 300u,
+        .symbol = 10u, .by_time = false, .strong_peaks = 15u
+    };
+    uint16_t samples[BARCODE_PART_SAMPLES];
+    uint8_t  buf[BARCODE_PART_MAX_BYTES];
+    uint16_t bitpos = 0u;
+    uint16_t length;
+    bool     b_same = true;
+
+    frame_pack_live(&live, buf);
+    CHECK((1u == frame_bits_get(buf, &bitpos, 3u))
+          && (7u == frame_bits_get(buf, &bitpos, 8u))
+          && (STATE_FOLLOW == frame_bits_get(buf, &bitpos, STATE_BITS)));
+    CHECK((4095u == frame_bits_get(buf, &bitpos, 12u))
+          && (1234u == frame_bits_get(buf, &bitpos, 12u))
+          && (4095u == frame_bits_get(buf, &bitpos, 12u)));   /* Clamped. */
+    CHECK((-7 == frame_bits_get_signed(buf, &bitpos, LINE_ERROR_BITS))
+          && (0u == frame_bits_get(buf, &bitpos, 1u))
+          && (1u == frame_bits_get(buf, &bitpos, 1u))
+          && (1u == frame_bits_get(buf, &bitpos, 1u)));
+    CHECK((-150 == frame_bits_get_signed(buf, &bitpos, SPEED_FIELD_BITS))
+          && (1023 == frame_bits_get_signed(buf, &bitpos,
+                                            SPEED_FIELD_BITS)));
+    CHECK((65535u == frame_bits_get(buf, &bitpos, 16u))
+          && (-512 == frame_bits_get_signed(buf, &bitpos, IMU_TILT_BITS))
+          && (511u == frame_bits_get(buf, &bitpos, IMU_LIFT_BITS))
+          && (1u == frame_bits_get(buf, &bitpos, 1u))
+          && (25u == frame_bits_get(buf, &bitpos, 9u)));
+    CHECK((125u == bitpos) && (0u == (buf[LIVE_FRAME_BYTES - 1u] & 0x07u)));
+    printf("sample live frame: ");
+
+    for (uint32_t index = 0u; index < LIVE_FRAME_BYTES; index++)
+    {
+        printf("%02x", buf[index]);
+    }
+
+    printf("\n");
+
+    for (uint32_t index = 0u; index < BARCODE_PART_SAMPLES; index++)
+    {
+        /* Cast: test readings 0..4095 that use every bit. */
+        samples[index] = (uint16_t) ((index * 1021u) & 0xFFFu);
+    }
+
+    length = frame_pack_barcode_part(&header, samples, 44u, buf);
+    CHECK((BARCODE_HEADER_BYTES + 66u) == length);       /* 44 x 12 bits. */
+    bitpos = 0u;
+    CHECK((1u == frame_bits_get(buf, &bitpos, 3u))
+          && (1u == frame_bits_get(buf, &bitpos, 5u))     /* 33 wraps.  */
+          && (2u == frame_bits_get(buf, &bitpos, 4u))
+          && (3u == frame_bits_get(buf, &bitpos, 4u))
+          && (300u == frame_bits_get(buf, &bitpos, 11u))
+          && (10u == frame_bits_get(buf, &bitpos, 6u))
+          && (0u == frame_bits_get(buf, &bitpos, 1u))
+          && (15u == frame_bits_get(buf, &bitpos, 6u)));
+    bitpos = BARCODE_HEADER_BYTES * 8u;
+
+    for (uint32_t index = 0u; index < 44u; index++)
+    {
+        b_same = b_same && (samples[index]
+                            == frame_bits_get(buf, &bitpos, 12u));
+    }
+
+    CHECK(b_same);
+    CHECK(BARCODE_PART_MAX_BYTES
+          == frame_pack_barcode_part(&header, samples, 500u, buf));
+
+    {
+        frame_raw_header_t   raw_header = { .capture = 3u, .part = 31u,
+                                            .parts = 32u, .total = 2048u };
+        packed_barcode_raw_t raw[2];
+        uint8_t              raw_buf[BARCODE_RAW_PART_MAX_BYTES];
+
+        raw[0].raw       = 0u;
+        raw[0].f.value   = 4000u;
+        raw[0].f.d_left  = packed_to_field(-8, BARCODE_DELTA_BITS);
+        raw[0].f.d_right = packed_to_field(7, BARCODE_DELTA_BITS);
+        raw[1].raw       = 0u;
+        raw[1].f.value   = 17u;
+        raw[1].f.d_left  = packed_to_field(1, BARCODE_DELTA_BITS);
+        raw[1].f.d_right = packed_to_field(-1, BARCODE_DELTA_BITS);
+        CHECK((BARCODE_RAW_HEADER_BYTES + 5u)
+              == frame_pack_barcode_raw_part(&raw_header, raw, 2u, raw_buf));
+        bitpos = 0u;
+        CHECK((1u == frame_bits_get(raw_buf, &bitpos, 3u))
+              && (3u == frame_bits_get(raw_buf, &bitpos, 5u))
+              && (31u == frame_bits_get(raw_buf, &bitpos, 6u))
+              && (32u == frame_bits_get(raw_buf, &bitpos, 6u))
+              && (2048u == frame_bits_get(raw_buf, &bitpos, 12u)));
+        CHECK((4000u == frame_bits_get(raw_buf, &bitpos, 12u))
+              && (-8 == frame_bits_get_signed(raw_buf, &bitpos, 4u))
+              && (7 == frame_bits_get_signed(raw_buf, &bitpos, 4u))
+              && (17u == frame_bits_get(raw_buf, &bitpos, 12u))
+              && (1 == frame_bits_get_signed(raw_buf, &bitpos, 4u))
+              && (-1 == frame_bits_get_signed(raw_buf, &bitpos, 4u)));
+        printf("sample raw part: ");
+
+        for (uint32_t index = 0u; index < (BARCODE_RAW_HEADER_BYTES + 5u);
+             index++)
+        {
+            printf("%02x", raw_buf[index]);
+        }
+
+        printf("\n");
+    }
 }
 
 /*!

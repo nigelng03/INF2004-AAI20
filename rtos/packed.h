@@ -220,6 +220,29 @@ typedef union
 _Static_assert(4u == sizeof(packed_barcode_result_t),
                "barcode result is one word");
 
+/* One raw barcode-sensor sample with the wheel movement since the previous
+ * sample (barcode task -> telemetry -> tools/live.py). 20 bits used.
+ * value: raw ADC 0..4095 -> 12 bits. d_left / d_right: wheel counts moved
+ * in 2 ms, -8..+7 (about 1 at following speed) -> 4 bits two's complement.
+ */
+#define BARCODE_ADC_BITS      12u
+#define BARCODE_DELTA_BITS     4u
+#define BARCODE_DELTA_MAX      7
+
+typedef union
+{
+    struct
+    {
+        uint32_t value    : BARCODE_ADC_BITS;
+        uint32_t d_left   : BARCODE_DELTA_BITS;
+        uint32_t d_right  : BARCODE_DELTA_BITS;
+        uint32_t reserved : 12;
+    } f;
+    uint32_t raw;
+} packed_barcode_raw_t;
+_Static_assert(4u == sizeof(packed_barcode_raw_t),
+               "barcode raw sample is one word");
+
 /* Obstacle status (scanner task -> controller). 18 bits used.
  * Distance 0..511 cm (ultrasonic range ~400 cm) -> 9 bits; 511 = no echo.
  */

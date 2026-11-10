@@ -27,6 +27,11 @@ void             barcode_init(void);
 void             barcode_start_task(void);
 bool             barcode_busy(void);
 bool             barcode_last_by_time(void);
+uint8_t          barcode_last_number(void);
+void             barcode_cancel(void);
+bool             barcode_raw_ready(uint8_t * p_number, uint16_t * p_count);
+packed_barcode_raw_t const * barcode_raw_samples(void);
+void             barcode_raw_release(void);
 packed_nav_cmd_t barcode_command_for(packed_barcode_result_t const * p_result);
 uint16_t         barcode_get_last(uint16_t * p_bins, uint16_t max_count,
                                   barcode_scan_result_t * p_scan,

@@ -45,7 +45,7 @@
 
 /* MQTT client (lwIP apps/mqtt) */
 #define MEMP_NUM_SYS_TIMEOUT        (LWIP_NUM_SYS_TIMEOUT_INTERNAL + 1)
-#define MQTT_OUTPUT_RINGBUF_SIZE    512
+#define MQTT_OUTPUT_RINGBUF_SIZE    1024    /* Barcode capture parts. */
 #define MQTT_REQ_MAX_IN_FLIGHT      8
 
 /* FreeRTOS (sys) integration */

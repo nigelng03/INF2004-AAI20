@@ -38,6 +38,45 @@
  *   command 3 | argument 5
  *     1 START, 2 STOP, 3 SPEED (arg = mm/s / 16, 0..31 -> 0..496 mm/s),
  *     4 NAV (arg = packed_nav_cmd_t)
+ *
+ * LIVE       topic robocar/<id>/f   16 bytes, every LIVE_PERIOD_MS
+ *                                   (125 bits used) for tools/live.py
+ *   field          bits  range / meaning
+ *   version          3   1
+ *   seq              8   0..255, wraps
+ *   state            3   packed_vehicle_state_t
+ *   ir_edge         12   raw ADC 0..4095 (right line sensor)
+ *   ir_center       12   raw ADC 0..4095 (middle line sensor)
+ *   ir_outer        12   raw ADC 0..4095 (barcode sensor)
+ *   line_error       5   -15..15
+ *   line_lost        1
+ *   crossing         1
+ *   barcode_busy     1   a barcode capture is in progress
+ *   speed_left      11   -1023..1023 mm/s
+ *   speed_right     11   -1023..1023 mm/s
+ *   distance_mm     16   0..65535 mm since start, wraps
+ *   roll_10th_deg   10   -512..511 (x0.1 deg)
+ *   lift_10th_mm     9   one-wheel lift 0..511 (x0.1 mm)
+ *   steady           1   roll not shaking
+ *   obstacle_cm      9   0..510 cm, 511 = no echo
+ *   (3 spare bits, zero)
+ *
+ * BARCODE    topic robocar/<id>/bc  one capture in up to 8 parts of
+ *   CAPTURE                         BARCODE_PART_SAMPLES readings:
+ *   header 48 bits: version 3 | capture 5 (0..31, wraps) | part 4 |
+ *     parts 4 | count 11 (readings in the capture, 0..1024) |
+ *     symbol 6 (Code 39 index, 63 = did not decode) | by_time 1 |
+ *     strong_peaks 6 | (8 spare bits, zero)
+ *   then the part's readings, 12 bits each (raw ADC, one per encoder
+ *   count). The last part may be shorter.
+ *
+ * BARCODE RAW topic robocar/<id>/br the same capture as every 2 ms sample
+ *                                   with each wheel's movement, in up to
+ *                                   32 parts of BARCODE_RAW_PART_SAMPLES:
+ *   header 32 bits: version 3 | capture 5 | part 6 | parts 6 |
+ *     total 12 (samples in the capture, 0..2048)
+ *   then per sample 20 bits: value 12 (raw ADC) | d_left 4 | d_right 4
+ *   (wheel counts moved since the previous sample, -8..7).
  */
 
 #ifndef FRAME_H
@@ -52,6 +91,19 @@
 #define HEARTBEAT_FRAME_BYTES 4u
 #define EVENT_FRAME_BYTES     4u
 #define COMMAND_FRAME_BYTES   1u
+#define LIVE_FRAME_BYTES      16u
+#define BARCODE_HEADER_BYTES  6u
+#define BARCODE_PART_SAMPLES  128u
+#define BARCODE_SAMPLE_BITS   12u
+#define BARCODE_PART_MAX_BYTES (BARCODE_HEADER_BYTES                       \
+                                + ((BARCODE_PART_SAMPLES                    \
+                                    * BARCODE_SAMPLE_BITS) / 8u))
+#define BARCODE_RAW_HEADER_BYTES 4u
+#define BARCODE_RAW_PART_SAMPLES 64u
+#define BARCODE_RAW_SAMPLE_BITS  20u
+#define BARCODE_RAW_PART_MAX_BYTES (BARCODE_RAW_HEADER_BYTES               \
+                                    + ((BARCODE_RAW_PART_SAMPLES            \
+                                        * BARCODE_RAW_SAMPLE_BITS) / 8u))
 
 /* Unpacked telemetry values (only used while building or reading a frame). */
 typedef struct
@@ -73,6 +125,48 @@ typedef struct
     uint8_t                barcode_symbol;
     uint8_t                hump_peak_mm;
 } frame_telemetry_t;
+
+/* Unpacked live values (only used while building or reading a frame). */
+typedef struct
+{
+    uint8_t                seq;
+    packed_vehicle_state_t state;
+    uint16_t               ir_edge;
+    uint16_t               ir_center;
+    uint16_t               ir_outer;
+    int8_t                 line_error;
+    bool                   line_lost;
+    bool                   crossing;
+    bool                   barcode_busy;
+    int16_t                speed_left;
+    int16_t                speed_right;
+    uint16_t               distance_mm;
+    int16_t                roll_10th_deg;
+    uint16_t               lift_10th_mm;
+    bool                   steady;
+    uint16_t               obstacle_cm;
+} frame_live_t;
+
+/* Header of one barcode capture part. */
+typedef struct
+{
+    uint8_t  capture;            /* Capture number, low 5 bits used.  */
+    uint8_t  part;               /* 0..parts-1.                        */
+    uint8_t  parts;              /* 1..8.                              */
+    uint16_t count;              /* Readings in the whole capture.     */
+    uint8_t  symbol;             /* Code 39 index, 63 = no decode.     */
+    bool     by_time;            /* Binned by time (wheels still).     */
+    uint8_t  strong_peaks;       /* Dark peaks the decoder found.      */
+} frame_barcode_header_t;
+
+/* Header of one raw barcode part. */
+typedef struct
+{
+    uint8_t  capture;            /* Capture number, low 5 bits used.  */
+    uint8_t  part;               /* 0..parts-1.                        */
+    uint8_t  parts;              /* 1..32.                             */
+    uint16_t total;              /* Samples in the whole capture.      */
+} frame_raw_header_t;
 
 /* Remote commands: 5 values -> 3 bits. */
 typedef enum
@@ -115,6 +209,13 @@ void     frame_pack_event(packed_controller_event_t event, uint8_t * p_out);
 bool     frame_unpack_command(uint8_t const * p_in, uint16_t length,
                               frame_command_t * p_command);
 uint8_t  frame_pack_command(frame_remote_cmd_t command, uint8_t arg);
+void     frame_pack_live(frame_live_t const * p_live, uint8_t * p_out);
+uint16_t frame_pack_barcode_part(frame_barcode_header_t const * p_header,
+                                 uint16_t const * p_samples, uint16_t samples,
+                                 uint8_t * p_out);
+uint16_t frame_pack_barcode_raw_part(frame_raw_header_t const * p_header,
+                                     packed_barcode_raw_t const * p_samples,
+                                     uint16_t samples, uint8_t * p_out);
 
 #endif /* FRAME_H */
 

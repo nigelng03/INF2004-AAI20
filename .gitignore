@@ -60,3 +60,5 @@ capture_*.txt
 dump_*.txt
 # IMU tilt logs saved by tools/console.py (imu mode)
 imu_*.txt
+# Live logs saved by tools/live.py
+logs/
