@@ -25,6 +25,8 @@ typedef bool (*motion_abort_fn_t)(void);
 
 /* Returns true when a blocking "drive until" move has found its target. */
 typedef bool (*motion_condition_fn_t)(void);
+/* Gives the compass heading (deg, clockwise); false if not available. */
+typedef bool (*motion_heading_fn_t)(float32_t * p_deg);
 
 void                   motion_init(void);
 void                   motion_start_task(void);
@@ -44,6 +46,7 @@ bool                   motion_is_calibrated(void);
 bool                   motion_drive_distance(float32_t distance_mm,
                                              float32_t speed_mm_s,
                                              motion_abort_fn_t p_abort);
+void                   motion_set_heading_source(motion_heading_fn_t p_fn);
 bool                   motion_turn(float32_t degrees, float32_t speed_mm_s,
                                    motion_abort_fn_t p_abort);
 bool                   motion_turn_until(float32_t max_degrees,

@@ -53,6 +53,7 @@ main (void)
     barcode_init();
     scanner_init();
     imu_init();
+    motion_set_heading_source(imu_heading_deg);   /* Compass turns. */
     controller_init();
 
     motion_start_task();

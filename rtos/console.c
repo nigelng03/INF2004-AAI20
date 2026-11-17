@@ -51,6 +51,9 @@
 #define TIME_BIN_MS         12.0f   /* barcode.c time fallback bin. */
 #define CAPTURE_SAMPLES     2000u   /* 2000 x 4 ms = 8 s. */
 #define CAPTURE_PERIOD_MS   4u
+#define MAG_SAMPLES         300u    /* 300 x 50 ms = 15 s. */
+#define MAG_PERIOD_MS       50u
+#define MAG_AXES            3u
 #define IMU_CAPTURE_SAMPLES 750u    /* 750 x 20 ms = 15 s at most. */
 #define IMU_LOG_MAX         300u    /* imu.c's test drive recording. */
 #define IMU_STOP_KEY        'x'
@@ -77,6 +80,7 @@ static void console_save_now(void);
 static void console_print_barcode(void);
 static void console_dump_barcode(void);
 static void console_capture(void);
+static void console_print_mag(void);
 static void console_capture_imu(void);
 static void console_print_imu_row(uint32_t elapsed, packed_imu_tilt_t tilt,
                                   int32_t counts);
@@ -324,6 +328,33 @@ console_dump_barcode (void)
 }
 
 /*!
+ * @brief Print the raw compass every IMU period for MAG_SAMPLES samples
+ * (turn the car by hand meanwhile): checks whether the heading is usable
+ * for turns (2026-11-17, wheel-count turns slip on the foam).
+ */
+static void
+console_print_mag (void)
+{
+    printf("MAG forward_axis %u up_axis %u forward_sign %d (mG x y z)\n",
+           (unsigned int) IMU_FORWARD_AXIS, (unsigned int) IMU_UP_AXIS,
+           (int) IMU_FORWARD_SIGN);
+
+    for (uint32_t sample = 0u; sample < MAG_SAMPLES; sample++)
+    {
+        int16_t mag_mg[MAG_AXES];
+
+        if (imu_get_mag_mg(mag_mg))
+        {
+            printf("MAG %d %d %d\n", mag_mg[0], mag_mg[1], mag_mg[2]);
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(MAG_PERIOD_MS));
+    }
+
+    printf("MAG END\n");
+}
+
+/*!
  * @brief Record the 3 IR sensors every CAPTURE_PERIOD_MS, then print them.
  *
  * Read-only: nothing moves. Recording first and printing afterwards keeps
@@ -535,6 +566,10 @@ console_task (void * p_arg)
         else if ('d' == key)
         {
             console_dump_barcode();
+        }
+        else if ('m' == key)
+        {
+            console_print_mag();
         }
         else if ('v' == key)
         {

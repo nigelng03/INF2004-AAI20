@@ -1,6 +1,69 @@
 # Logbook
 
-## 2026-11-10 — Track day: live WiFi view, barcode F, sharp curve, obstacle bypass
+## 2026-11-17 - Track: compass turns, obstacle detour, barcode A/S, junctions
+
+All tested on the track with tools/live.py; recordings in logs/ (not in git).
+
+**Turns (all of them: detour, junction, U-turn).** Spin turns slip on the foam
+mat, so wheel counts gave anything from ~45 to ~120 deg, and right turns only
+~75 deg (turn test, live.py keys l / r / u). Fixes, in order:
+- Every blocking move now waits until both wheels have stopped
+  (`motion_settle`): the one-command queue overwrote the STOP, the speed PID
+  integrals were never reset, and after a spin the car kept turning 30-40 deg.
+- Turns are checked after stopping and nudged slowly to within 3 deg
+  (`TURN_TOLERANCE_DEG`, `TURN_FIX_*`).
+- **Turns now steer by the compass** (LSM303 magnetometer, `TURN_USE_COMPASS`):
+  hand test on the mat after hard-iron correction (`MAG_CENTRE_*`,
+  `MAG_RADIUS_*`) read +91/+91/+89/+90 deg per quarter turn. Wheel counts
+  (`TURN_SCALE_LEFT/RIGHT`, right 1.2) are the fallback. The compass heading
+  drifts while driving across the mat (the field varies by place), so only
+  on-the-spot turns use it.
+
+**Obstacle detour.** Width now measured right (10 cm obstacle reads 10 cm,
+`OBSTACLE_BEAM_HALF_DEG` 15). 90 deg turns; sideways = edge + `BYPASS_MARGIN_MM`
+(90) + half the car; forward = distance + depth (12 cm) + margin +
+`US_TO_AXLE_MM` + `CAR_REAR_OVERHANG_MM` (70 + 50, ESTIMATES: the car turns
+about its rear axle and hit the obstacle with its back). A leg stops if
+anything is closer than 12 cm ahead. Last turn back = turn until the line is
+seen (`motion_turn_until`). Remote STOP aborts any move (`controller_request_stop`).
+Detour reported working on the track.
+
+**Barcodes.** F (narrow ~6 mm) reads reliably. The A sheet (~4.4 mm) and S
+(~3.2 mm) are smaller prints: with the old sensor the A's narrow white gaps read
+grey (1200-2100, white 300), so bars merged. Speed made no difference (50 vs 100
+mm/s). Not a decoder setting: the decoder measures the bar width each pass
+(1-19 mm). The team fitted a different IR sensor, turned so its two eyes sit
+across the car, at a height that still clears the ramp: white ~200-300, black
+~3000-4000, and **A and S then read in test drives**. Decoder changes:
+- 15-bar fallback: peaks split into groups at big gaps (a mark before the
+  sheet), runs of 16 with one peak skipped, quick pass then refine; plus a
+  darkness score (wide bars read darker) to tell A from O / R. Real track
+  captures of F and A are host tests (`g_track_f`, `g_track_a`).
+- `BARCODE_END_COUNTS` 80 -> 160 (50 mm): on small prints the thin bars read
+  faint and *S* has ~32 mm (*A* ~44 mm) with only thin bars, so the capture was
+  cut in two.
+- Lowering the old sensor made white read 800-1650 (too close): keep the height
+  where white reads lowest.
+
+**Junctions.** A read 'A' but the car went straight over the + crossing:
+`JUNCTION_CONFIRM_MM` 12 -> 5 (a crossing met ~20 deg off is black on both line
+sensors for only ~9 mm). Not yet re-tested.
+
+**Telemetry / tools.** Live frame now 19 bytes with the raw compass (mag x, y).
+Events wait in the queue until sent (a full output buffer dropped
+"BARCODE read 'S'"). live.py: panels per rubric item, compass heading, turn
+test keys, re-subscribes after a broker restart, shows the letter from the
+recording if the event is lost. Idle: LED 2 = barcode sensor (white / red).
+Console `m` prints the raw compass.
+
+**Known issues.** Unplugging USB restarts the car (power dip): wait for car
+ONLINE. The amqtt broker sometimes keeps a dead connection after the car
+restarts: restart the broker. Pick-up stop (rubric item) is suppressed while
+tilted; not fixed.
+
+158 host checks, 0 BARR-C findings, clean build.
+
+## 2026-11-10 - Track day: live WiFi view, barcode F, sharp curve, obstacle bypass
 
 All of this was tuned on the real track with the car unplugged, from the new live
 dashboard (`tools/live.py`, logs in `logs/<date_time>/`).

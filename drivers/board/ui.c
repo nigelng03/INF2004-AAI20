@@ -44,6 +44,7 @@ static uint32_t          g_blink_at_ms;
 static bool              gb_blink_on;
 
 static uint32_t ui_now_ms(void);
+static void     ui_put(uint32_t rgb);
 
 /*!
  * @brief Set up the LED PIO program, the buzzer PWM and the buttons.
@@ -94,6 +95,23 @@ ui_show (uint32_t rgb)
 }
 
 /*!
+ * @brief Send one LED's colour (the LEDs take them in order; a pause
+ * longer than 50 us starts again at the first).
+ *
+ * @param[in] rgb  0xRRGGBB.
+ */
+static void
+ui_put (uint32_t rgb)
+{
+    uint32_t red   = (rgb >> 16u) & COLOUR_BYTE_MASK;
+    uint32_t green = (rgb >> 8u) & COLOUR_BYTE_MASK;
+    uint32_t blue  = rgb & COLOUR_BYTE_MASK;
+
+    pio_sm_put_blocking(gp_pio, g_state_machine,
+                        ((green << 16u) | (red << 8u) | blue) << WS2812_SHIFT);
+}
+
+/*!
  * @brief Toggle the LEDs between a colour and off every period.
  *
  * @param[in] rgb        The colour as 0xRRGGBB.
@@ -110,6 +128,29 @@ ui_blink (uint32_t rgb, uint32_t period_ms)
         gb_blink_on   = !gb_blink_on;
         ui_show(gb_blink_on ? rgb : UI_OFF);
     }
+}
+
+/*!
+ * @brief Blink the first LED and show a steady colour on the second (idle:
+ * the second LED shows what the barcode sensor sees).
+ *
+ * @param[in] rgb         The first LED's blink colour.
+ * @param[in] period_ms   Half the blink period.
+ * @param[in] second_rgb  The second LED's colour.
+ */
+void
+ui_blink_with (uint32_t rgb, uint32_t period_ms, uint32_t second_rgb)
+{
+    uint32_t const now_ms = ui_now_ms();
+
+    if ((now_ms - g_blink_at_ms) >= period_ms)
+    {
+        g_blink_at_ms = now_ms;
+        gb_blink_on   = !gb_blink_on;
+    }
+
+    ui_put(gb_blink_on ? rgb : UI_OFF);
+    ui_put(second_rgb);
 }
 
 /*!

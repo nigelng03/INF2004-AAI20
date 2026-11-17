@@ -38,6 +38,8 @@
 #define PEAKS_BITS          6u
 #define PEAKS_MAX           63
 #define BITS_PER_BYTE       8u
+#define MAG_BITS            12u
+#define MAG_MAX             2047
 #define RAW_PART_BITS       6u
 #define RAW_TOTAL_BITS      12u
 #define RAW_TOTAL_MAX       4095
@@ -342,6 +344,10 @@ frame_pack_live (frame_live_t const * p_live, uint8_t * p_out)
     frame_bits_put(p_out, &bitpos, p_live->steady, FLAG_BITS);
     frame_put_clamped(p_out, &bitpos, p_live->obstacle_cm, OBSTACLE_MAX,
                       OBSTACLE_BITS);
+    frame_bits_put(p_out, &bitpos, packed_to_field(packed_clamp_i32(
+        p_live->mag_x, -MAG_MAX - 1, MAG_MAX), MAG_BITS), MAG_BITS);
+    frame_bits_put(p_out, &bitpos, packed_to_field(packed_clamp_i32(
+        p_live->mag_y, -MAG_MAX - 1, MAG_MAX), MAG_BITS), MAG_BITS);
 }
 
 /*!

@@ -60,10 +60,11 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
      One high beep = decoded, two low beeps = looked like a barcode but did not decode.
      Then `console.py b` shows what was seen.
    - `python tools/decode_frames.py live <broker-ip>`: decode the car's MQTT frames.
-   - **`python tools/live.py`** (2026-11-10): live wireless dashboard over WiFi/MQTT, no
+   - **`python tools/live.py`** (2026-11-10, panels 2026-11-17): live wireless dashboard over WiFi/MQTT, no
      USB needed. Shows state, raw IR sensors, line error, wheel speeds, roll/lift,
      obstacle distance (20 Hz `.../f` frame), a `BARCODES READ:` line and the event list.
-     Keys: `g` START, space STOP (aborts any move at once), `q` quit. Everything is saved
+     Keys: `g` START, space STOP (aborts any move at once), `l`/`r`/`u` turn test
+     (car IDLE), `q` quit. Idle LED 2 = barcode sensor (white / red). Everything is saved
      in `logs/<date_time>/` (git-ignored): `live.csv`, `events.txt`, every barcode
      capture (`barcode_*_<letter>.txt`, same format as `console.py dump`) and its raw
      2 ms samples with both wheel counts (`barcode_*_raw.csv`). Needs the broker running
@@ -129,7 +130,7 @@ code is in `motion.c`). Splitting more into `drivers/` is fine, but keep it buil
   red stopped. Double high beep = hump or side ramp (one 300 ms beep when IDLE).
 - Calibrations are stored in flash on the car: reflashing keeps them.
 
-## Status (2026-11-10)
+## Status (2026-11-17)
 Verified on the car: line following on the full figure-8 track incl. X-crossings,
 obstacle stop (5/5), off-track stop, bounded line search, IMU (1.00 g, axes), motor
 check, flash-stored calibration, WiFi + MQTT both directions (14-byte telemetry at 2 Hz,
@@ -144,6 +145,16 @@ check, flash-stored calibration, WiFi + MQTT both directions (14-byte telemetry 
   finds the line again. Last change (turn back *until the line is seen*, cancel the
   barcode capture after the bypass) is flashed but not yet run.
 - Motion calibration passed on the car (0.3097 mm/count, effective track 73.2 mm).
+2026-11-17 (details: LOGBOOK.md):
+- **Turns steer by the compass** (spin turns slip on the foam). Hard-iron
+  correction measured on the mat (`MAG_CENTRE_*` in config.h): redo it if the
+  IMU or motors move (console `m` or live.py compass readout, four hand quarter
+  turns). Turn test: live.py keys `l` / `r` / `u` with the car IDLE.
+- **Obstacle detour works on the track** (90 deg turns, width measured right).
+- **Barcodes**: F, A and S read in test drives with the new barcode sensor
+  (turned eyes-across, height where white reads lowest but clears the ramp).
+- **Junction after A/B/C**: was missed at a + crossing; confirm distance now
+  5 mm. Re-test the left turn after A.
 
 ## Open decisions / next work
 1. **RTOS choice**: the team README says **µT-Kernel**; this branch uses **FreeRTOS**

@@ -29,6 +29,7 @@ bool             barcode_busy(void);
 bool             barcode_last_by_time(void);
 uint8_t          barcode_last_number(void);
 void             barcode_cancel(void);
+bool             barcode_sensor_dark(void);
 bool             barcode_raw_ready(uint8_t * p_number, uint16_t * p_count);
 packed_barcode_raw_t const * barcode_raw_samples(void);
 void             barcode_raw_release(void);

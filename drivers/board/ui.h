@@ -35,10 +35,13 @@ typedef enum
 #define UI_YELLOW 0x141400u
 #define UI_PURPLE 0x140014u
 #define UI_CYAN   0x001414u
+#define UI_WHITE  0x0F0F0Fu
 
 void       ui_init(void);
 void       ui_show(uint32_t rgb);
 void       ui_blink(uint32_t rgb, uint32_t period_ms);
+void       ui_blink_with(uint32_t rgb, uint32_t period_ms,
+                         uint32_t second_rgb);
 void       ui_beep(uint8_t times, uint16_t duration_ms, uint16_t freq_hz);
 ui_press_t ui_button_update(ui_button_t button);
 bool       ui_button_pressed(ui_button_t button);

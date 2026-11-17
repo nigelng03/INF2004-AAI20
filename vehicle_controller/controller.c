@@ -1160,6 +1160,39 @@ controller_handle_remote (packed_controller_event_t event)
         g_ctrl.speed_scale = (0u != command.f.arg)
                              ? (speed_mm_s / FOLLOW_SPEED_MM_S) : 1.0f;
     }
+    else if ((RCMD_NAV == command.f.cmd) && (STATE_IDLE == g_ctrl.state))
+    {
+        /* Turn test (tools/live.py keys l / r / u): turn on the spot now,
+         * with the same turn as the obstacle bypass, so the real angle on
+         * the mat can be checked and TURN_ANGLE_SCALE set.
+         */
+        float32_t degrees = 0.0f;
+
+        if (NAV_LEFT == command.f.arg)
+        {
+            degrees = QUARTER_TURN_DEG;
+        }
+        else if (NAV_RIGHT == command.f.arg)
+        {
+            degrees = -QUARTER_TURN_DEG;
+        }
+        else if (NAV_UTURN == command.f.arg)
+        {
+            degrees = UTURN_DEG;
+        }
+        else
+        {
+            /* Straight or stop: nothing to turn. */
+        }
+
+        if (fabsf(degrees) > 1.0f)
+        {
+            gb_stop_now = false;
+            printf("TURN TEST %d deg\n", (int) degrees);
+            (void) motion_turn(degrees, BYPASS_TURN_SPEED_MM_S,
+                               controller_abort_requested);
+        }
+    }
     else if (RCMD_NAV == command.f.cmd)
     {
         /* Cast: frame_unpack_command() accepted only arg < NAV_COUNT. */
@@ -1294,7 +1327,11 @@ controller_state_idle (ui_press_t go_press, ui_press_t cal_press)
     line_logic_calib_t cal_copy;
     bool               b_calibrated = line_get_calibration(&cal_copy);
 
-    ui_blink(b_calibrated ? UI_YELLOW : UI_RED, BLINK_IDLE_MS);
+    /* LED 1 blinks the idle colour; LED 2 shows the barcode sensor:
+     * white = it sees white, red = it sees a black bar.
+     */
+    ui_blink_with(b_calibrated ? UI_YELLOW : UI_RED, BLINK_IDLE_MS,
+                  barcode_sensor_dark() ? UI_RED : UI_WHITE);
 
     if ((ui_button_pressed(UI_BUTTON_GO)) && (ui_button_pressed(UI_BUTTON_CAL)))
     {

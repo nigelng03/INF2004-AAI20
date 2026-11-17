@@ -16,6 +16,7 @@ All application data uses the **minimum number of bits** for its valid range
 | `packed_hump_result_t` | imu task (in EVT_HUMP) | 24 | peak_mm 8, length (4 mm units) 8, max_tilt 6 (deg), valid 1, one_wheel 1 (side ramp, from the roll) |
 | `packed_imu_status_t` | imu task | 27 | pitch 8 (0.5 deg), yaw_rate 10 (deg/s), accel 7 (1/16 g), available 1, on_ramp 1 (pitched, or one wheel lifted) |
 | `packed_imu_tilt_t` | imu task | 29 | pitch 10 (0.1 deg), roll 10 (0.1 deg), one-wheel lift 9 (0.1 mm) |
+| `packed_imu_heading_t` | imu task -> motion turns | 13 | heading 12 (0.1 deg, clockwise, hard-iron corrected), valid 1 |
 | `packed_barcode_raw_t` | barcode task -> telemetry (raw capture) | 20 | value 12 (raw ADC), d_left 4, d_right 4 (wheel counts moved in 2 ms, -8..7) |
 | `packed_controller_status_t` | controller task | 25 | state 3, stop_reason 3, pending_nav 3, last_barcode 6, max_hump_mm 8 (highest this run), obstacle_pause 1, crossing_hold 1 |
 | `packed_controller_event_t` | any task or ISR -> controller queue (16) | 32 | type 4, payload 28 |
@@ -51,7 +52,7 @@ Topic base `robocar/robocar-01/`.
 | `t` | car -> PC, every 500 ms + on state change | 14 | version 3, seq 8, state 3, stop_reason 3, pending_nav 3, faults 8, speed_left 11, speed_right 11, distance_cm 16, line_error 5, line_lost 1, crossing 1, off_track 1, obstacle_cm 9, pitch (0.5 deg) 8, barcode symbol 6 (63 = none), highest hump peak this run mm 8, 7 spare |
 | `hb` | car -> PC, every 2 s | 4 | version 3, uptime_s 21, rssi 8 |
 | `e` | car -> PC, QoS 1 | 4 | event type 4 + payload 28 (BARCODE: barcode result, HUMP: hump result, OBSTACLE: obstacle profile) |
-| `f` | car -> PC, every 50 ms | 16 | live: version 3, seq 8, state 3, raw IR edge/center/outer 12 each, line_error 5, lost 1, crossing 1, barcode_busy 1, speed_left/right 11 each, distance_mm 16 (wraps), roll 10 (0.1 deg), lift 9 (0.1 mm), steady 1, obstacle_cm 9, 3 spare |
+| `f` | car -> PC, every 50 ms | 19 | live: version 3, seq 8, state 3, raw IR edge/center/outer 12 each, line_error 5, lost 1, crossing 1, barcode_busy 1, speed_left/right 11 each, distance_mm 16 (wraps), roll 10 (0.1 deg), lift 9 (0.1 mm), steady 1, obstacle_cm 9, mag_x 12, mag_y 12 (mG, compass), 3 spare |
 | `bc` | car -> PC, after each capture | 6 + 1.5 per reading | header 48: version 3, capture 5, part 4, parts 4, count 11, symbol 6 (63 = not decoded), by_time 1, strong_peaks 6, 8 spare; then up to 128 readings x 12 bits |
 | `br` | car -> PC, after `bc` | 4 + 2.5 per sample | header 32: version 3, capture 5, part 6, parts 6, total 12; then up to 64 samples x 20 bits (`packed_barcode_raw_t`) |
 | `s` | car -> PC, retained | 1 | 1 = online, 0 = offline (last will) |

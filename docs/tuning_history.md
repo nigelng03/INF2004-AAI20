@@ -14,6 +14,9 @@ What was measured or tried on the real car, so nobody repeats a failed experimen
 | 10-29 | + STEER_KP2 60 (extra corner gain) + CORNER_SLOWDOWN 0.5 | **Worse**: jittery turns, lost the line, U-turns. Reverted to 0 |
 | 10-29 | RAMP_SPEED_FACTOR 0.7 (slower while tilted) | Kept |
 | 11-10 | SHARP_CORNER_START 0.6 / SHARP_CORNER_MIN 0.5: slow down only when \|error\| > 0.6 (down to half speed at full error), steering unchanged | To test: in the circle the error sat at -14/15 with full steering and the line slid out (live log 16:21) |
+| 11-17 | (same) | Car held the circle on the track; kept |
+| 11-17 | Turns: wait for wheels to stop after every move, compass-steered turns | Turns now ~90 deg on the foam (were 45-120) |
+| 11-17 | JUNCTION_CONFIRM_MM 12 -> 5 | To test: + crossing after A was missed |
 
 Known open issue: in tight corners the line sometimes slips outside both sensors (LEDs
 cyan); the bounded search (+-70 deg) usually recovers. Change ONE value at a time.

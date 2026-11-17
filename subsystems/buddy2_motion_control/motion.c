@@ -4,6 +4,8 @@
  */
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "motion.h"
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -36,6 +38,9 @@
 #define MIN_SPEED_MM_S      1.0f
 #define PI_F                3.14159265f
 #define DEGREES_PER_TURN    360.0f
+#define HALF_TURN_DEG       180.0f
+#define COMPASS_COUNT_LIMIT 2.5f      /* Encoder limit for compass turns. */
+#define COMPASS_FACTOR_MS   2u        /* Timeout x this for compass turns. */
 #define HALF                0.5f
 #define MOTION_STACK_WORDS  1024u
 #define MOTION_QUEUE_LENGTH 1u
@@ -66,6 +71,37 @@ typedef struct
     int32_t   right_start;
     float32_t arc_counts;
 } motion_turn_ctx_t;
+
+/* Context of a compass turn: spin until the heading has changed enough
+ * (an encoder limit stops it if the compass does not follow).
+ */
+typedef struct
+{
+    motion_turn_ctx_t turn;
+    float32_t         start_deg;   /* Heading at the start.              */
+    float32_t         want_deg;    /* Turn wanted, + = clockwise (right). */
+    float32_t         max_counts;  /* Encoder limit.                      */
+} motion_compass_ctx_t;
+
+/* Context of a compass correction: spin until the heading error changes
+ * sign (or is small).
+ */
+typedef struct
+{
+    float32_t target_deg;
+    float32_t direction;           /* +1 = turning clockwise. */
+} motion_compass_fix_ctx_t;
+
+/* Context of a turn correction: spin until the signed rotation reaches
+ * the target (counts, + = left / counter-clockwise).
+ */
+typedef struct
+{
+    int32_t   left_start;
+    int32_t   right_start;
+    float32_t target;
+    float32_t direction;          /* +1 = rotation must rise, -1 = fall. */
+} motion_turn_fix_ctx_t;
 
 /* Context of a "turn until a condition" move. */
 typedef struct
@@ -118,7 +154,24 @@ static bool     motion_turn_done(void * p_ctx);
 static bool     motion_until_done(void * p_ctx);
 static bool     motion_turn_until_done(void * p_ctx);
 static float32_t motion_turned_counts(motion_turn_ctx_t const * p_move);
+static float32_t motion_rotation_counts(int32_t left_start,
+                                        int32_t right_start);
+static bool      motion_turn_fix_done(void * p_ctx);
+static bool      motion_turn_correct(motion_turn_ctx_t const * p_turn,
+                                     float32_t degrees,
+                                     float32_t counts_per_deg,
+                                     motion_abort_fn_t p_abort);
 static int16_t  motion_speed_to_i16(float32_t speed_mm_s);
+static void     motion_settle(void);
+static float32_t motion_turn_scale(float32_t degrees);
+static float32_t motion_wrap180(float32_t degrees);
+static bool      motion_compass_done(void * p_ctx);
+static bool      motion_compass_fix_done(void * p_ctx);
+static bool      motion_turn_compass(float32_t degrees, float32_t speed_mm_s,
+                                     motion_abort_fn_t p_abort);
+static void      motion_spin(float32_t clockwise, int16_t wheel_speed);
+
+static motion_heading_fn_t gp_heading;   /* Set once at start-up. */
 
 /*!
  * @brief Set up the motor PWM, encoder pins and ISR, and the command queue.
@@ -350,7 +403,16 @@ motion_turn (float32_t degrees, float32_t speed_mm_s,
     float32_t         mm_per_count;
     float32_t         track_width_mm;
     int16_t           wheel_speed = motion_speed_to_i16(fabsf(speed_mm_s));
+    bool              b_ok        = false;
+    float32_t         heading;
 
+    if ((0 != TURN_USE_COMPASS) && (NULL != gp_heading)
+        && (gp_heading(&heading)))
+    {
+        return (motion_turn_compass(degrees, speed_mm_s, p_abort));
+    }
+
+    degrees *= motion_turn_scale(degrees);   /* Measured on the mat. */
     motion_get_calibration(&mm_per_count, &track_width_mm);
     motion_get_counts(&ctx.left_start, &ctx.right_start);
     ctx.arc_counts = ((PI_F * track_width_mm * fabsf(degrees))
@@ -367,9 +429,258 @@ motion_turn (float32_t degrees, float32_t speed_mm_s,
         motion_command(MOTION_SPEED, wheel_speed, (int16_t) -wheel_speed);
     }
 
-    return (motion_run_until(motion_turn_done, &ctx, p_abort,
-                             motion_timeout_ms(ctx.arc_counts * mm_per_count,
-                                               speed_mm_s)));
+    if (motion_run_until(motion_turn_done, &ctx, p_abort,
+                         motion_timeout_ms(ctx.arc_counts * mm_per_count,
+                                           speed_mm_s)))
+    {
+        b_ok = motion_turn_correct(&ctx, degrees,
+                                   ctx.arc_counts / fmaxf(fabsf(degrees),
+                                                          1.0f),
+                                   p_abort);
+    }
+
+    return (b_ok);
+}
+
+/*!
+ * @brief Where turns read the compass from (rtos/main.c: imu_heading_deg).
+ *
+ * @param[in] p_fn  The heading source; NULL = wheel counts only.
+ */
+void
+motion_set_heading_source (motion_heading_fn_t p_fn)
+{
+    gp_heading = p_fn;
+}
+
+/*!
+ * @brief Turn on the spot by the compass: the wheels slip on the foam, so
+ * wheel counts alone gave anything from ~45 to ~120 deg (2026-11-17).
+ * Spin until the heading has changed by |degrees| - TURN_COMPASS_LEAD_DEG,
+ * stop, then nudge slowly until within TURN_TOLERANCE_DEG of the target.
+ *
+ * @param[in] degrees     + = left (counter-clockwise).
+ * @param[in] speed_mm_s  Wheel speed for the main spin.
+ * @param[in] p_abort     Checked while turning; may be NULL.
+ *
+ * @return false if aborted, timed out or the compass did not follow.
+ */
+static bool
+motion_turn_compass (float32_t degrees, float32_t speed_mm_s,
+                     motion_abort_fn_t p_abort)
+{
+    motion_compass_ctx_t ctx;
+    float32_t            mm_per_count;
+    float32_t            track_width_mm;
+    float32_t            heading;
+    float32_t            target;
+    int16_t const        fix_speed = motion_speed_to_i16(TURN_FIX_SPEED_MM_S);
+    bool                 b_ok;
+
+    motion_get_calibration(&mm_per_count, &track_width_mm);
+    motion_get_counts(&ctx.turn.left_start, &ctx.turn.right_start);
+    (void) gp_heading(&ctx.start_deg);
+    ctx.want_deg   = -degrees;                    /* Clockwise positive. */
+    /* Encoder limit: 2.5x the counts the turn would take without slip. */
+    ctx.max_counts = COMPASS_COUNT_LIMIT
+                     * (((PI_F * track_width_mm * fabsf(degrees))
+                         / DEGREES_PER_TURN) / mm_per_count);
+    ctx.turn.arc_counts = ctx.max_counts;
+    target = ctx.start_deg + ctx.want_deg;
+
+    motion_spin(ctx.want_deg, motion_speed_to_i16(fabsf(speed_mm_s)));
+    b_ok = motion_run_until(motion_compass_done, &ctx, p_abort,
+                            COMPASS_FACTOR_MS * motion_timeout_ms(
+                                ctx.max_counts * mm_per_count, speed_mm_s));
+
+    for (uint32_t attempt = 0u; (attempt < TURN_FIX_TRIES) && b_ok; attempt++)
+    {
+        motion_compass_fix_ctx_t fix;
+        float32_t                error;
+
+        b_ok  = gp_heading(&heading);
+        error = motion_wrap180(target - heading);
+
+        if ((!b_ok) || (fabsf(error) <= TURN_TOLERANCE_DEG))
+        {
+            break;
+        }
+
+        fix.target_deg = target;
+        fix.direction  = (error > 0.0f) ? 1.0f : -1.0f;
+        motion_spin(fix.direction, fix_speed);
+        b_ok = motion_run_until(motion_compass_fix_done, &fix, p_abort,
+                                TURN_FIX_TIMEOUT_MS);
+    }
+
+    if (b_ok && (gp_heading(&heading)))
+    {
+        printf("TURN %d deg by compass: off by %d deg\n", (int) degrees,
+               (int) motion_wrap180(target - heading));
+    }
+
+    return (b_ok);
+}
+
+/*!
+ * @brief Spin on the spot.
+ *
+ * @param[in] clockwise    > 0 = clockwise (right), otherwise left.
+ * @param[in] wheel_speed  Wheel speed (positive).
+ */
+static void
+motion_spin (float32_t clockwise, int16_t wheel_speed)
+{
+    if (clockwise > 0.0f)
+    {
+        /* Right: right wheel backwards. Cast: |speed| <= 32767. */
+        motion_command(MOTION_SPEED, wheel_speed, (int16_t) -wheel_speed);
+    }
+    else
+    {
+        /* Left: left wheel backwards. Cast: as above. */
+        motion_command(MOTION_SPEED, (int16_t) -wheel_speed, wheel_speed);
+    }
+}
+
+/*!
+ * @brief An angle folded into -180..180 deg.
+ *
+ * @param[in] degrees  Any angle.
+ *
+ * @return The same direction, -180..180.
+ */
+static float32_t
+motion_wrap180 (float32_t degrees)
+{
+    float32_t wrapped = fmodf(degrees + HALF_TURN_DEG, DEGREES_PER_TURN);
+
+    wrapped = (wrapped < 0.0f) ? (wrapped + DEGREES_PER_TURN) : wrapped;
+
+    return (wrapped - HALF_TURN_DEG);
+}
+
+/*!
+ * @brief Compass turn done: turned far enough by the compass, or the
+ * encoder limit (the compass did not follow).
+ *
+ * @param[in] p_ctx  A motion_compass_ctx_t.
+ *
+ * @return true when done.
+ */
+static bool
+motion_compass_done (void * p_ctx)
+{
+    /* Cast: motion_turn_compass() passes a motion_compass_ctx_t. */
+    motion_compass_ctx_t const * p_move =
+        (motion_compass_ctx_t const *) p_ctx;
+    float32_t heading;
+    bool      b_done = (motion_turned_counts(&p_move->turn)
+                        >= p_move->max_counts);
+
+    if ((!b_done) && (gp_heading(&heading)))
+    {
+        /* Turned so far in the wanted direction (0..360, unwrapped by
+         * taking the direction into account).
+         */
+        float32_t turned = (heading - p_move->start_deg)
+                           * ((p_move->want_deg >= 0.0f) ? 1.0f : -1.0f);
+
+        turned = (turned < -TURN_COMPASS_LEAD_DEG)
+                 ? (turned + DEGREES_PER_TURN) : turned;
+        b_done = (turned >= (fabsf(p_move->want_deg)
+                             - TURN_COMPASS_LEAD_DEG));
+    }
+
+    return (b_done);
+}
+
+/*!
+ * @brief Compass correction done: the error has reached zero (changed
+ * sign) or is within half the tolerance.
+ *
+ * @param[in] p_ctx  A motion_compass_fix_ctx_t.
+ *
+ * @return true when done.
+ */
+static bool
+motion_compass_fix_done (void * p_ctx)
+{
+    /* Cast: motion_turn_compass() passes a motion_compass_fix_ctx_t. */
+    motion_compass_fix_ctx_t const * p_fix =
+        (motion_compass_fix_ctx_t const *) p_ctx;
+    float32_t heading;
+    bool      b_done = true;
+
+    if (gp_heading(&heading))
+    {
+        float32_t const error = motion_wrap180(p_fix->target_deg - heading);
+
+        b_done = ((error * p_fix->direction) <= (TURN_TOLERANCE_DEG * HALF));
+    }
+
+    return (b_done);
+}
+
+/*!
+ * @brief After a turn has stopped: measure how far the car really turned
+ * (the wheels roll on after the count is reached) and spin back or on
+ * slowly until it is within TURN_TOLERANCE_DEG, at most TURN_FIX_TRIES
+ * times. 2026-11-17: the turns overshot, so the leg after "turn back"
+ * headed into the obstacle.
+ *
+ * @param[in] p_turn          The finished turn (start counts).
+ * @param[in] degrees         The turn asked for (+ = left).
+ * @param[in] counts_per_deg  Mean wheel counts per degree.
+ * @param[in] p_abort         Checked while turning; may be NULL.
+ *
+ * @return false if a correction was aborted or timed out.
+ */
+static bool
+motion_turn_correct (motion_turn_ctx_t const * p_turn, float32_t degrees,
+                     float32_t counts_per_deg, motion_abort_fn_t p_abort)
+{
+    float32_t const target    = degrees * counts_per_deg;
+    float32_t const tolerance = TURN_TOLERANCE_DEG * counts_per_deg;
+    int16_t const   fix_speed = motion_speed_to_i16(TURN_FIX_SPEED_MM_S);
+    bool            b_ok      = true;
+
+    for (uint32_t attempt = 0u; (attempt < TURN_FIX_TRIES) && b_ok; attempt++)
+    {
+        float32_t const error = target
+                                - motion_rotation_counts(p_turn->left_start,
+                                                         p_turn->right_start);
+
+        if (fabsf(error) <= tolerance)
+        {
+            break;
+        }
+
+        {
+            motion_turn_fix_ctx_t fix;
+
+            fix.left_start  = p_turn->left_start;
+            fix.right_start = p_turn->right_start;
+            fix.target      = target;
+            fix.direction   = (error > 0.0f) ? 1.0f : -1.0f;
+
+            if (error > 0.0f)
+            {
+                /* More left: left wheel back. Cast: |speed| <= 32767. */
+                motion_command(MOTION_SPEED, (int16_t) -fix_speed, fix_speed);
+            }
+            else
+            {
+                /* Cast: |speed| <= 32767, so the negation fits int16_t. */
+                motion_command(MOTION_SPEED, fix_speed, (int16_t) -fix_speed);
+            }
+
+            b_ok = motion_run_until(motion_turn_fix_done, &fix, p_abort,
+                                    TURN_FIX_TIMEOUT_MS);
+        }
+    }
+
+    return (b_ok);
 }
 
 /*!
@@ -397,6 +708,8 @@ motion_turn_until (float32_t max_degrees, float32_t min_degrees,
     int16_t                 wheel_speed = motion_speed_to_i16(
         fabsf(speed_mm_s));
 
+    min_degrees *= motion_turn_scale(max_degrees);
+    max_degrees *= motion_turn_scale(max_degrees);
     motion_get_calibration(&mm_per_count, &track_width_mm);
     motion_get_counts(&ctx.turn.left_start, &ctx.turn.right_start);
     counts_per_deg      = ((PI_F * track_width_mm) / DEGREES_PER_TURN)
@@ -762,8 +1075,38 @@ motion_run_until (motion_done_fn_t p_done, void * p_ctx,
     }
 
     motion_stop();
+    motion_settle();
 
     return (b_ok);
+}
+
+/*!
+ * @brief Wait until the STOP has taken effect and the wheels have stopped
+ * (at most SETTLE_MAX_MS). The command queue holds one command, so without
+ * this the next move's command replaced the STOP before the PID task saw
+ * it: the integrals were never reset and, after a spin, the wheel that ran
+ * backwards lagged ~1 s, turning the car another 30-40 deg (10/17 Nov).
+ */
+static void
+motion_settle (void)
+{
+    TickType_t const start = xTaskGetTickCount();
+    bool             b_still = false;
+
+    while ((!b_still)
+           && ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(SETTLE_MAX_MS)))
+    {
+        packed_motion_status_t status;
+        int32_t                left;
+        int32_t                right;
+
+        vTaskDelay(pdMS_TO_TICKS(SPEED_PERIOD_MS));
+        status  = motion_get_status();
+        left    = packed_sign_extend(status.f.left_mm_s, SPEED_FIELD_BITS);
+        right   = packed_sign_extend(status.f.right_mm_s, SPEED_FIELD_BITS);
+        b_still = (abs(left) < SETTLE_SPEED_MM_S)
+                  && (abs(right) < SETTLE_SPEED_MM_S);
+    }
 }
 
 /*!
@@ -845,6 +1188,61 @@ motion_turned_counts (motion_turn_ctx_t const * p_move)
     /* Casts: count differences to float for the averaging. */
     return ((fabsf((float32_t) (left - p_move->left_start))
              + fabsf((float32_t) (right - p_move->right_start))) * HALF);
+}
+
+/*!
+ * @brief Turn calibration for this surface: the wheels slip differently
+ * turning left and right on the foam (17 Nov: right turns reached ~75 deg).
+ *
+ * @param[in] degrees  The turn (+ = left).
+ *
+ * @return The factor to apply to the angle.
+ */
+static float32_t
+motion_turn_scale (float32_t degrees)
+{
+    return ((degrees >= 0.0f) ? TURN_SCALE_LEFT : TURN_SCALE_RIGHT);
+}
+
+/*!
+ * @brief Signed rotation since a start: (right moved - left moved) / 2,
+ * + = left (counter-clockwise).
+ *
+ * @param[in] left_start   Left count at the start.
+ * @param[in] right_start  Right count at the start.
+ *
+ * @return Counts.
+ */
+static float32_t
+motion_rotation_counts (int32_t left_start, int32_t right_start)
+{
+    int32_t left;
+    int32_t right;
+
+    motion_get_counts(&left, &right);
+
+    /* Casts: count differences to float. */
+    return (((float32_t) (right - right_start)
+             - (float32_t) (left - left_start)) * HALF);
+}
+
+/*!
+ * @brief A turn correction is done once the rotation reaches the target.
+ *
+ * @param[in] p_ctx  A motion_turn_fix_ctx_t.
+ *
+ * @return true when done.
+ */
+static bool
+motion_turn_fix_done (void * p_ctx)
+{
+    /* Cast: motion_turn_correct() passes a motion_turn_fix_ctx_t. */
+    motion_turn_fix_ctx_t const * p_fix =
+        (motion_turn_fix_ctx_t const *) p_ctx;
+    float32_t const rotation = motion_rotation_counts(p_fix->left_start,
+                                                      p_fix->right_start);
+
+    return (((rotation - p_fix->target) * p_fix->direction) >= 0.0f);
 }
 
 /*!

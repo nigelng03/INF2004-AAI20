@@ -21,6 +21,12 @@
 
 #define RAD2DEG            57.29578f
 #define AXES               3u
+#define MG_PER_GAUSS       1000.0f
+#define TENTHS_PER_DEG     10.0f
+#define FULL_TURN_DEG      360.0f
+#define HEADING_10TH_MAX   3599
+#define MG_MIN             (-32768)
+#define MG_MAX             32767
 #define AXIS_BYTES         6u
 #define REG_AUTO_INC       0x80u     /* LSM303: auto-increment address. */
 #define FAILURES_RETRY     25u       /* ~0.5 s of failed reads.         */
@@ -113,6 +119,14 @@ static float32_t imu_accel_pitch(float32_t const * p_accel,
 static float32_t imu_accel_roll(float32_t const * p_accel);
 static float32_t imu_track_mm(void);
 static float32_t imu_heading(float32_t const * p_mag);
+static void      imu_publish_heading(float32_t const * p_mag);
+
+/* Last compass reading in milligauss, for the console 'm' check only
+ * (diagnostics: each axis is one atomic 16-bit store).
+ */
+static volatile int16_t g_mag_mg[AXES];
+static volatile bool    gb_mag_seen;
+static volatile uint32_t g_heading;      /* packed_imu_heading_t. */
 static void      imu_post(packed_event_type_t type, uint32_t payload);
 static int32_t   imu_to_i16(uint32_t low, uint32_t high);
 static void      imu_zero(imu_state_t * p_state, float32_t raw_pitch,
@@ -172,6 +186,67 @@ imu_get_tilt (void)
     packed_imu_tilt_t tilt = { .raw = packed_read(&g_tilt) };
 
     return (tilt);
+}
+
+/*!
+ * @brief Compass heading for turns, corrected for the car's own magnets
+ * (MAG_CENTRE_* / MAG_RADIUS_*): 0..360 deg, clockwise seen from above.
+ *
+ * @param[out] p_deg  The heading.
+ *
+ * @return false if the compass has not been read yet.
+ */
+bool
+imu_heading_deg (float32_t * p_deg)
+{
+    packed_imu_heading_t heading = { .raw = packed_read(&g_heading) };
+
+    /* Cast: tenths of a degree, 12 bits. */
+    *p_deg = (float32_t) heading.f.heading_10th / TENTHS_PER_DEG;
+
+    return (0u != heading.f.valid);
+}
+
+/*!
+ * @brief Work out and publish the corrected heading from one reading.
+ *
+ * @param[in] p_mag  AXES compass values in gauss.
+ */
+static void
+imu_publish_heading (float32_t const * p_mag)
+{
+    packed_imu_heading_t heading = { .raw = 0u };
+    /* Sensor x is the car's side axis, -y its forward axis (config.h). */
+    float32_t const side    = ((p_mag[0] * MG_PER_GAUSS) - MAG_CENTRE_X_MG)
+                              / MAG_RADIUS_X_MG;
+    float32_t const forward = -((p_mag[1] * MG_PER_GAUSS) - MAG_CENTRE_Y_MG)
+                              / MAG_RADIUS_Y_MG;
+    float32_t       degrees = atan2f(side, forward) * RAD2DEG;
+
+    degrees = (degrees < 0.0f) ? (degrees + FULL_TURN_DEG) : degrees;
+    /* Cast: 0..3599 tenths fit the 12-bit field. */
+    heading.f.heading_10th = (uint32_t) packed_clamp_i32(
+        (int32_t) (degrees * TENTHS_PER_DEG), 0, HEADING_10TH_MAX);
+    heading.f.valid        = 1u;
+    packed_publish(&g_heading, heading.raw);
+}
+
+/*!
+ * @brief The last compass reading (console check of the heading).
+ *
+ * @param[out] p_mg  AXES values in milligauss (x, y, z of the sensor).
+ *
+ * @return false if the compass has not been read yet.
+ */
+bool
+imu_get_mag_mg (int16_t * p_mg)
+{
+    for (uint32_t axis = 0u; axis < AXES; axis++)
+    {
+        p_mg[axis] = g_mag_mg[axis];
+    }
+
+    return (gb_mag_seen);
 }
 
 /*!
@@ -786,6 +861,20 @@ imu_task (void * p_arg)
             {
                 imu_process(&state, accel, mag, b_mag_ok, raw_pitch,
                             raw_roll);
+
+                if (b_mag_ok)
+                {
+                    for (uint32_t axis = 0u; axis < AXES; axis++)
+                    {
+                        /* Cast: |field| < 32 gauss, so mG fits 16 bits. */
+                        g_mag_mg[axis] = (int16_t) packed_clamp_i32(
+                            (int32_t) (mag[axis] * MG_PER_GAUSS),
+                            MG_MIN, MG_MAX);
+                    }
+
+                    gb_mag_seen = true;
+                    imu_publish_heading(mag);
+                }
             }
         }
     }

@@ -11,12 +11,15 @@
 #ifndef IMU_H
 #define IMU_H
 
+#include <stdbool.h>
 #include "packed.h"
 
 void                imu_init(void);
 void                imu_start_task(void);
 packed_imu_status_t imu_get_status(void);
 packed_imu_tilt_t   imu_get_tilt(void);
+bool                imu_get_mag_mg(int16_t * p_mg);
+bool                imu_heading_deg(float32_t * p_deg);
 void                imu_start_log(void);
 uint32_t            imu_get_log(uint32_t * p_tilt, int16_t * p_counts,
                                 uint32_t max_count);

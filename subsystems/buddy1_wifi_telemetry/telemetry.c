@@ -371,6 +371,7 @@ telemetry_publish_live (void)
     packed_controller_status_t controller = controller_get_status();
     float32_t                  dist_mm    = fabsf(motion_distance_mm());
     uint16_t                   raw[IR_SENSORS];
+    int16_t                    mag_mg[IR_SENSORS];   /* x, y, z. */
     frame_live_t               live;
     uint8_t                    buf[LIVE_FRAME_BYTES];
 
@@ -405,6 +406,13 @@ telemetry_publish_live (void)
     live.steady        = (0u != tilt.f.steady);
     /* Cast: a 9-bit distance. */
     live.obstacle_cm   = (uint16_t) obstacle.f.distance_cm;
+
+    if (imu_get_mag_mg(mag_mg))
+    {
+        live.mag_x = mag_mg[0];
+        live.mag_y = mag_mg[1];
+    }
+
     frame_pack_live(&live, buf);
     (void) telemetry_publish(TOPIC_BASE "/f", buf, sizeof(buf));
 }
@@ -551,15 +559,26 @@ static void
 telemetry_publish_events (void)
 {
     uint32_t raw;
+    bool     b_sent = true;
 
-    while (pdTRUE == xQueueReceive(gh_events, &raw, 0u))
+    /* Peek first and remove only once lwIP took it: when the output buffer
+     * was full (a barcode capture being sent), events used to be dropped,
+     * e.g. "BARCODE read 'S'" never reached the dashboard (17 Nov). A
+     * failed event is retried on the next call.
+     */
+    while (b_sent && (pdTRUE == xQueuePeek(gh_events, &raw, 0u)))
     {
         packed_controller_event_t event = { .raw = raw };
         uint8_t                   buf[EVENT_FRAME_BYTES];
 
         frame_pack_event(event, buf);
-        (void) telemetry_publish_qos(TOPIC_BASE "/e", buf, sizeof(buf),
-                                     QOS_AT_LEAST_ONCE);
+        b_sent = telemetry_publish_qos(TOPIC_BASE "/e", buf, sizeof(buf),
+                                       QOS_AT_LEAST_ONCE);
+
+        if (b_sent)
+        {
+            (void) xQueueReceive(gh_events, &raw, 0u);
+        }
     }
 }
 

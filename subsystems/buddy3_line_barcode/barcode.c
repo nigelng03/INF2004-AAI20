@@ -59,6 +59,7 @@ static barcode_map_t const g_commands[] =
 
 static volatile bool  gb_busy;
 static volatile bool  gb_cancel;    /* Drop the capture in progress. */
+static volatile bool  gb_dark_now;  /* Sensor sees dark (LED check).  */
 
 /* Capture state: only the barcode task uses these. */
 static uint32_t         g_sums[BARCODE_SCAN_MAX_BINS];
@@ -191,6 +192,18 @@ barcode_last_by_time (void)
 }
 
 /*!
+ * @brief Does the barcode sensor see dark right now (more than
+ * BARCODE_TRIGGER / 2 above the white level it follows)?
+ *
+ * @return true for dark (a bar), false for white.
+ */
+bool
+barcode_sensor_dark (void)
+{
+    return (gb_dark_now);
+}
+
+/*!
  * @brief Drop any capture in progress (the controller calls this after an
  * obstacle bypass: crossing the line on the way back started a capture
  * that kept the car in slow barcode mode, 10 Nov).
@@ -280,6 +293,8 @@ barcode_task (void * p_arg)
         /* Cast: a 12-bit reading, signed for the level arithmetic. */
         value    = (int32_t) line_read_outer();
         white    = white_x16 / (1 << BASELINE_SHIFT);
+        /* The same "dark" test the capture uses (shown on LED 2 in idle). */
+        gb_dark_now = (value > (white + (trigger / 2)));
 
         if (gb_cancel)
         {

@@ -109,6 +109,10 @@ def live_frame(data):
     f["steady"] = bool(b.get(1))
     o = b.get(9)
     f["obstacle_cm"] = None if o == 511 else o
+    if len(data) >= 19:                            # compass (2026-11-17)
+        f["mag_x"], f["mag_y"] = b.get(12, True), b.get(12, True)
+    else:
+        f["mag_x"] = f["mag_y"] = 0
     return f
 
 

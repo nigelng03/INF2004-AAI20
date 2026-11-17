@@ -47,6 +47,26 @@
 #define SPEED_KP                0.0006f /* Duty per (count/s) of error.  */
 #define SPEED_KI                0.003f  /* Duty per count of error.      */
 #define SPEED_I_LIMIT           0.5f    /* Max duty from the integral.   */
+#define SETTLE_SPEED_MM_S       15      /* After a move: wait until both */
+#define SETTLE_MAX_MS           400u    /* wheels are below this speed.  */
+#define TURN_SCALE_LEFT         1.0f    /* MEASURED on the mat (live.py    */
+#define TURN_SCALE_RIGHT        1.2f    /* keys l/r/u): asked 90 / real.   */
+                                        /* 17 Nov: left and U-turn OK,     */
+                                        /* right only ~75 deg -> 90/75.    */
+#define TURN_USE_COMPASS        1       /* Turns steer by the compass.     */
+#define TURN_COMPASS_LEAD_DEG   4.0f    /* Stop this early (coasting).     */
+/* Compass hard-iron correction (the car's own magnets), MEASURED 2026-11-17
+ * by turning the car by hand on the mat: four quarter turns then read
+ * +91/+91/+89/+90 deg. Redo if the IMU or motors move.
+ */
+#define MAG_CENTRE_X_MG         118
+#define MAG_CENTRE_Y_MG         (-190)
+#define MAG_RADIUS_X_MG         542
+#define MAG_RADIUS_Y_MG         534
+#define TURN_TOLERANCE_DEG      3.0f    /* After a turn: correct if off  */
+#define TURN_FIX_SPEED_MM_S     35.0f   /* by more, slowly, at most      */
+#define TURN_FIX_TRIES          3u      /* this many times.              */
+#define TURN_FIX_TIMEOUT_MS     2000u
 #define STALL_MS                600u
 
 /* ------------------------------------------------------ Buddy 3: line */
@@ -95,7 +115,9 @@
 #define SEARCH_SPEED_MM_S       100.0f
 #define LOST_TIMEOUT_MS         1500u
 
-#define JUNCTION_CONFIRM_MM     12.0f
+#define JUNCTION_CONFIRM_MM     5.0f    /* Was 12: a + crossing met ~20 deg */
+                                        /* off is black on both sensors    */
+                                        /* for only ~9 mm (missed, 17 Nov). */
 #define JUNCTION_CLEAR_MM       30.0f
 #define CROSSING_MAX_MM         150.0f
 #define SENSOR_TO_AXLE_MM       140.0f  /* MEASURE (rough). */
@@ -108,16 +130,20 @@
                                         /* 400 (tried 10 Nov) let the foam */
                                         /* track trigger and hold captures */
                                         /* open; track bars read 2600+.    */
-#define BARCODE_END_COUNTS      80u     /* ~25 mm past the last dark spot: */
-                                        /* the widest space is ~13 mm, and */
-                                        /* a crossing line can follow soon. */
+#define BARCODE_END_COUNTS      160u    /* ~50 mm past the last dark spot. */
+                                        /* Was 80 (25 mm): on small prints */
+                                        /* the thin bars read faint, and   */
+                                        /* *S* has ~32 mm (*A* ~44 mm) with*/
+                                        /* only thin bars: the capture was */
+                                        /* cut in two (17 Nov).            */
 #define BARCODE_QUIET_MS        3000u   /* Or this long without dark (a  */
                                         /* slow hand push takes 1.5 s+   */
                                         /* over the thin-bar stretches). */
 #define BARCODE_MAX_MS          8000u   /* A capture never lasts longer.  */
 #define BARCODE_MIN_PEAKS       4u      /* Fewer dark peaks = a line, not  */
                                         /* a barcode: not reported.        */
-#define BARCODE_SPEED_MM_S      80.0f   /* Was 120: wobbled over the bars. */
+#define BARCODE_SPEED_MM_S      80.0f   /* Was 120: wobbled. 50 (17 Nov): */
+                                        /* no sharper (blur is the spot).  */
 #define BARCODE_STEER_FACTOR    0.5f    /* Steering x this while reading;  */
                                         /* a lost line is then crossed    */
                                         /* straight, not searched for (a  */
@@ -223,13 +249,21 @@
 #define OBSTACLE_ZONE_CM        30u     /* Beside it up to this far beyond */
                                         /* counts against the clearance.   */
 #define OBSTACLE_NEED_CM        26u     /* Margin 10 + car width 16.       */
-#define BYPASS_MARGIN_MM        50.0f   /* Clearance (100, 40, 80 tried).  */
+#define BYPASS_MARGIN_MM        90.0f   /* Clearance (100,40,80,50 tried). */
+#define US_TO_AXLE_MM           70.0f   /* ESTIMATE: ultrasonic sensor to  */
+                                        /* the rear (drive) axle.          */
+#define CAR_REAR_OVERHANG_MM    50.0f   /* ESTIMATE: body behind the axle. */
+                                        /* 17 Nov: the car turned to the   */
+                                        /* line with its back still beside */
+                                        /* the obstacle and hit it.        */
 #define CAR_HALF_WIDTH_MM       80.0f
 #define OBSTACLE_DEPTH_MM       120.0f  /* Track obstacle 10 cm + 2.     */
 #define BYPASS_SPEED_MM_S       120.0f
 #define BYPASS_TURN_SPEED_MM_S  60.0f   /* Turns: at 120 they slid past   */
                                         /* 90 deg on the foam (10 Nov).   */
 #define BYPASS_ANGLE_DEG        90.0f   /* Turn out/back (45 = diagonal).  */
+#define BYPASS_TOO_CLOSE_CM     12u     /* Detour legs: stop if anything   */
+                                        /* is this close ahead (no crash). */
 #define BYPASS_ALIGN_MIN_DEG    45.0f   /* Last turn onto the line: stop   */
 #define BYPASS_ALIGN_MAX_DEG    120.0f  /* when it is seen in this range.  */
 #define REACQUIRE_MAX_MM        500.0f

@@ -348,6 +348,24 @@ typedef union
 } packed_imu_tilt_t;
 _Static_assert(4u == sizeof(packed_imu_tilt_t), "imu tilt is one word");
 
+/* Compass heading (IMU task -> motion turns). 13 bits used.
+ * 0..359.9 deg clockwise (seen from above) in 0.1 deg -> 12 bits, valid 1.
+ */
+#define IMU_HEADING_BITS      12u
+
+typedef union
+{
+    struct
+    {
+        uint32_t heading_10th : IMU_HEADING_BITS;
+        uint32_t valid        : 1;
+        uint32_t reserved     : 19;
+    } f;
+    uint32_t raw;
+} packed_imu_heading_t;
+_Static_assert(4u == sizeof(packed_imu_heading_t),
+               "imu heading is one word");
+
 /* Controller event message (any task or ISR -> controller queue). 32 bits.
  * 4-bit event type + 28-bit payload (holds any packed record's low bits).
  */

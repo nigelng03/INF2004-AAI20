@@ -39,8 +39,8 @@
  *     1 START, 2 STOP, 3 SPEED (arg = mm/s / 16, 0..31 -> 0..496 mm/s),
  *     4 NAV (arg = packed_nav_cmd_t)
  *
- * LIVE       topic robocar/<id>/f   16 bytes, every LIVE_PERIOD_MS
- *                                   (125 bits used) for tools/live.py
+ * LIVE       topic robocar/<id>/f   19 bytes, every LIVE_PERIOD_MS
+ *                                   (149 bits used) for tools/live.py
  *   field          bits  range / meaning
  *   version          3   1
  *   seq              8   0..255, wraps
@@ -59,6 +59,8 @@
  *   lift_10th_mm     9   one-wheel lift 0..511 (x0.1 mm)
  *   steady           1   roll not shaking
  *   obstacle_cm      9   0..510 cm, 511 = no echo
+ *   mag_x           12   compass sensor x, -2048..2047 mG (two's complement)
+ *   mag_y           12   compass sensor y, -2048..2047 mG
  *   (3 spare bits, zero)
  *
  * BARCODE    topic robocar/<id>/bc  one capture in up to 8 parts of
@@ -91,7 +93,7 @@
 #define HEARTBEAT_FRAME_BYTES 4u
 #define EVENT_FRAME_BYTES     4u
 #define COMMAND_FRAME_BYTES   1u
-#define LIVE_FRAME_BYTES      16u
+#define LIVE_FRAME_BYTES      19u
 #define BARCODE_HEADER_BYTES  6u
 #define BARCODE_PART_SAMPLES  128u
 #define BARCODE_SAMPLE_BITS   12u
@@ -145,6 +147,8 @@ typedef struct
     uint16_t               lift_10th_mm;
     bool                   steady;
     uint16_t               obstacle_cm;
+    int16_t                mag_x;
+    int16_t                mag_y;
 } frame_live_t;
 
 /* Header of one barcode capture part. */

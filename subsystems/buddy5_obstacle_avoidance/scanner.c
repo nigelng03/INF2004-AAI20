@@ -6,6 +6,7 @@
 
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
 #include "scanner.h"
 #include "FreeRTOS.h"
 #include "semphr.h"
@@ -59,6 +60,9 @@ static int32_t  scanner_abs(int32_t value);
 static void     scanner_task(void * p_arg);
 static uint16_t scanner_measure_at(int32_t degrees);
 static bool     scanner_line_seen(void);
+static bool     scanner_too_close(void);
+static bool     scanner_drive_clear(float32_t distance_mm, float32_t speed,
+                                    motion_abort_fn_t p_abort);
 
 /*!
  * @brief Set up the trigger/echo pins, the echo ISR, the servo and mutex.
@@ -293,8 +297,13 @@ scanner_bypass (packed_obstacle_profile_t const * p_profile,
                                : -p_detail->right_extent_cm;
     float32_t offset  = ((edge_cm > 0.0f) ? (edge_cm * CM_TO_MM) : 0.0f)
                         + BYPASS_MARGIN_MM + CAR_HALF_WIDTH_MM;
+    /* The distance is from the ultrasonic, but the car turns about its
+     * rear axle: the axle must get past the obstacle's far side plus the
+     * body behind it before turning back to the line.
+     */
     float32_t past    = (p_profile->f.distance_cm * CM_TO_MM)
-                        + OBSTACLE_DEPTH_MM + BYPASS_MARGIN_MM;
+                        + OBSTACLE_DEPTH_MM + BYPASS_MARGIN_MM
+                        + US_TO_AXLE_MM + CAR_REAR_OVERHANG_MM;
     float32_t speed   = BYPASS_SPEED_MM_S;
     float32_t turn_speed = BYPASS_TURN_SPEED_MM_S;
     /* Out and back at BYPASS_ANGLE_DEG (45 by default, not 90: 10 Nov the
@@ -311,7 +320,7 @@ scanner_bypass (packed_obstacle_profile_t const * p_profile,
 
     if (b_ok)
     {
-        b_ok = motion_drive_distance(offset / sine, speed, p_abort);
+        b_ok = scanner_drive_clear(offset / sine, speed, p_abort);
     }
 
     if (b_ok)
@@ -321,7 +330,7 @@ scanner_bypass (packed_obstacle_profile_t const * p_profile,
 
     if (b_ok)
     {
-        b_ok = motion_drive_distance(ahead, speed, p_abort);
+        b_ok = scanner_drive_clear(ahead, speed, p_abort);
     }
 
     if (b_ok)
@@ -352,6 +361,47 @@ scanner_bypass (packed_obstacle_profile_t const * p_profile,
     }
 
     return (b_ok);
+}
+
+/*!
+ * @brief Something closer than BYPASS_TOO_CLOSE_CM straight ahead?
+ *
+ * @return true if the car would hit it.
+ */
+static bool
+scanner_too_close (void)
+{
+    packed_obstacle_status_t status = scanner_get_status();
+
+    /* Not OBSTACLE_MIN_CM here: on 17 Nov the obstacle read 7-9 cm. */
+    return ((status.f.distance_cm > 0u)
+            && (status.f.distance_cm < BYPASS_TOO_CLOSE_CM));
+}
+
+/*!
+ * @brief Drive straight for a detour leg, but stop rather than hit
+ * something (2026-11-17: the car drove into the obstacle).
+ *
+ * @param[in] distance_mm  The leg.
+ * @param[in] speed        Speed in mm/s.
+ * @param[in] p_abort      Checked while driving; may be NULL.
+ *
+ * @return true if the whole leg was driven.
+ */
+static bool
+scanner_drive_clear (float32_t distance_mm, float32_t speed,
+                     motion_abort_fn_t p_abort)
+{
+    bool const b_blocked = motion_drive_until(scanner_too_close, speed,
+                                              distance_mm, p_abort);
+
+    if (b_blocked)
+    {
+        printf("BYPASS stopped: something %u cm ahead\n",
+               (unsigned int) BYPASS_TOO_CLOSE_CM);
+    }
+
+    return ((!b_blocked) && ((NULL == p_abort) || (!p_abort())));
 }
 
 /*!

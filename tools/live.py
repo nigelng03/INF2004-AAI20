@@ -19,6 +19,8 @@ Everything is also saved under logs/<date_time>/:
 Keys (Windows): g = START   space / x = STOP   q = quit
 """
 import collections
+import math
+import re
 import os
 import sys
 import threading
@@ -32,9 +34,21 @@ try:
 except ImportError:
     msvcrt = None
 
-BAR_WIDTH = 30
-LOG_LINES = 10
+
+BAR_WIDTH = 24
+LOG_LINES = 8
 STALE_S = 1.0
+WIDTH = 100
+REFRESH_S = 0.2
+READ_PAIR_S = 15.0                  # a message and a recording of one read
+
+# ANSI colours (Windows Terminal / VS Code terminal).
+BOLD, DIM, RESET = "\x1b[1m", "\x1b[2m", "\x1b[0m"
+GREEN, YELLOW, RED, CYAN, MAGENTA = ("\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[36m",
+                                     "\x1b[35m")
+STATE_COLOURS = {"FOLLOW": GREEN, "IDLE": YELLOW, "LOST": CYAN, "AVOID": MAGENTA,
+                 "STOPPED": RED, "CALIBRATING": CYAN}
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class Car:
@@ -57,10 +71,15 @@ class Car:
         self.csv = open(os.path.join(log_dir, "live.csv"), "w", buffering=1)
         self.csv.write("pc_time,seq,state,ir_edge,ir_center,ir_outer,line_error,"
                        "line_lost,crossing,barcode_busy,speed_left,speed_right,"
-                       "distance_mm,roll_deg,lift_mm,steady,obstacle_cm\n")
+                       "distance_mm,roll_deg,lift_mm,steady,obstacle_cm,mag_x,mag_y\n")
         self.event_file = open(os.path.join(log_dir, "events.txt"), "w", buffering=1)
         self.last_state = None
         self.reads = collections.deque(maxlen=6)     # recent barcode results
+        self.last_read = None                        # (text, time)
+        self.read_letter = None                      # last letter shown,
+        self.read_at = 0.0                           # and when (pc time)
+        self.last_hump = None                        # (text, time)
+        self.last_obstacle = None                    # (text, time)
 
     def note(self, text):
         stamp = time.strftime("%H:%M:%S")
@@ -75,7 +94,8 @@ class Car:
             f["ir_outer"], f["line_error"], int(f["line_lost"]), int(f["crossing"]),
             int(f["barcode_busy"]), f["speed_left_mm_s"], f["speed_right_mm_s"],
             f["distance_mm"], f["roll_deg"], f["lift_mm"], int(f["steady"]),
-            "" if f["obstacle_cm"] is None else f["obstacle_cm"])) + "\n")
+            "" if f["obstacle_cm"] is None else f["obstacle_cm"],
+            f["mag_x"], f["mag_y"])) + "\n")
         if f["state"] != self.last_state:
             self.note(f"state {self.last_state or '-'} -> {f['state']}")
             self.last_state = f["state"]
@@ -85,14 +105,24 @@ class Car:
         if e["type"] == "BARCODE":
             text = (f"BARCODE read '{e['text']}' -> {e['command']}" if e.get("valid")
                     else "BARCODE seen but NOT decoded")
-            self.reads.appendleft(f"{e['text']} ({time.strftime('%H:%M:%S')})"
-                                  if e.get("valid") else f"? ({time.strftime('%H:%M:%S')})")
+            letter = e["text"] if e.get("valid") else "?"
+            # Already shown from the recording (its message came first)?
+            if not (letter == self.read_letter and time.time() - self.read_at < READ_PAIR_S):
+                self.reads.appendleft(letter)
+            self.read_letter, self.read_at = letter, time.time()
+            self.last_read = ((f"{e['text']}  ->  {e['command']}" if e.get("valid")
+                               else "seen, letter NOT read"), time.strftime("%H:%M:%S"))
         elif e["type"] == "HUMP":
             text = (f"HUMP {e['peak_mm']} mm high, {e['length_mm']} mm long"
                     + (" (one wheel)" if e["one_wheel"] else ""))
+            self.last_hump = (f"{e['peak_mm']} mm high, {e['length_mm']} mm long"
+                              + (" (one wheel)" if e["one_wheel"] else ""),
+                              time.strftime("%H:%M:%S"))
         elif e["type"] == "OBSTACLE":
             text = (f"OBSTACLE {e['closest_cm']} cm, {e['width_cm']} cm wide,"
                     f" go {e['bypass_side']}")
+            self.last_obstacle = (f"{e['closest_cm']} cm away, {e['width_cm']} cm wide,"
+                                  f" go {e['bypass_side']}", time.strftime("%H:%M:%S"))
         else:
             text = e["type"] + (" " + str(details) if details else "")
         self.note(text)
@@ -117,6 +147,15 @@ class Car:
                                  f" ({len(samples) * 0.31:.0f} mm), white {light} black {dark},"
                                  f" {p['strong_peaks']} dark peaks, letter {letter}")
             self.note("capture saved: " + os.path.basename(path))
+            # The recording carries the car's result too: show it if the
+            # car's BARCODE message did not arrive (it can be lost on a weak
+            # link, 17 Nov).
+            if letter != "none" and not (letter == self.read_letter
+                                         and time.time() - self.read_at < READ_PAIR_S):
+                self.reads.appendleft(letter)
+                self.read_letter, self.read_at = letter, time.time()
+                self.last_read = (f"{letter}  (from the recording)", time.strftime("%H:%M:%S"))
+                self.note(f"BARCODE read '{letter}' (from the recording)")
 
     def on_raw_part(self, p):
         if p["part"] == 0:
@@ -155,61 +194,118 @@ def centre_bar(value, high, width=BAR_WIDTH):
     return "".join(cells)
 
 
+def visible(text):
+    return len(ANSI.sub("", text))
+
+
+def fit(text, width=WIDTH):
+    """Pad (or cut) a line to the screen width, ignoring colour codes."""
+    if visible(text) > width:
+        text = ANSI.sub("", text)[:width]
+    return text + " " * (width - visible(text)) + RESET
+
+
+def section(title):
+    return (f"{DIM}-- {RESET}{BOLD}{title}{RESET} "
+            f"{DIM}{'-' * (WIDTH - len(title) - 4)}{RESET}")
+
+
+def stamp(item):
+    if not item:
+        return f"{DIM}none yet{RESET}"
+    return f"{BOLD}{item[0]}{RESET}  {DIM}({item[1]}){RESET}"
+
+
 def draw(car, broker):
     lines = []
     now = time.time()
     with car.lock:
         f, t, hb = car.live, car.telemetry, car.heartbeat
         age = now - car.live_time if f else None
-        online = {None: "waiting", True: "ONLINE", False: "OFFLINE"}[car.online]
-        link = f"car {online}"
-        if hb:
-            link += f"   uptime {hb['uptime_s']} s   WiFi {hb['rssi_dbm']} dBm"
-        if age is not None:
-            link += f"   live {'OK' if age < STALE_S else f'STALE {age:.0f} s'}"
-        lines.append(f"ROBOCAR LIVE   broker {broker}   {link}")
-        lines.append(f"logging to {car.log_dir}   ({car.frames} frames)")
-        lines.append("")
-        lines.append("BARCODES READ: " + ("   ".join(car.reads) if car.reads
-                                          else "none yet")
-                     + "   (? = seen, letter not read)")
-        lines.append("")
+
+        # Header: connection.
+        online = {None: f"{YELLOW}waiting{RESET}", True: f"{GREEN}ONLINE{RESET}",
+                  False: f"{RED}OFFLINE{RESET}"}[car.online]
+        if age is None:
+            live = ""
+        elif age < STALE_S:
+            live = f"{GREEN}live OK{RESET}"
+        else:
+            live = f"{RED}live STALE {age:.0f} s{RESET}"
+        wifi = f"WiFi {hb['rssi_dbm']} dBm   up {hb['uptime_s']} s" if hb else ""
+        lines.append(f"{BOLD}ROBOCAR LIVE{RESET}   car {online}   {live}   {wifi}"
+                     f"   {DIM}{time.strftime('%H:%M:%S')}{RESET}")
+
+        # State.
         if t:
+            colour = STATE_COLOURS.get(t["state"], "")
             faults = ", ".join(x for x in t["faults"] if x not in ("WIFI_LOST", "MQTT_LOST"))
-            lines.append(f"STATE {t['state']:<12} stop reason {t['stop_reason']:<14}"
-                         f" next turn {t['pending_nav']}")
-            lines.append(f"last barcode {t['last_barcode'] or '-'}   highest hump"
-                         f" {t['highest_hump_mm']} mm   distance {t['distance_cm']} cm"
-                         f"   faults {faults or 'none'}")
+            stop = t["stop_reason"] if t["state"] == "STOPPED" else "-"
+            lines.append(f"STATE  {colour}{BOLD}{t['state']:<9}{RESET}   stop reason {stop:<13}"
+                         f" next turn {t['pending_nav']:<8} faults {faults or 'none'}")
         else:
-            lines.append("STATE (no telemetry yet)")
-            lines.append("")
-        lines.append("")
+            lines.append(f"STATE  {DIM}(no telemetry yet){RESET}")
+
+        # Line following and motion.
+        lines.append(section("LINE / MOTION"))
         if f:
-            lines.append(f"IR right  {f['ir_edge']:5d} {bar(f['ir_edge'], 4095)}   (high = black)")
-            lines.append(f"IR middle {f['ir_center']:5d} {bar(f['ir_center'], 4095)}")
-            lines.append(f"IR barcode{f['ir_outer']:5d} {bar(f['ir_outer'], 4095)}"
-                         + ("   CAPTURING" if f["barcode_busy"] else ""))
-            lines.append(f"line error {f['line_error']:+3d}  {centre_bar(-f['line_error'], 15)}"
-                         + ("  LOST" if f["line_lost"] else "")
-                         + ("  CROSSING" if f["crossing"] else ""))
-            lines.append(f"speed L {f['speed_left_mm_s']:5d}  R {f['speed_right_mm_s']:5d} mm/s")
-            lines.append(f"roll {f['roll_deg']:+5.1f} deg   one-wheel lift {f['lift_mm']:4.1f} mm"
-                         + ("" if f["steady"] else "   (shaking)"))
-            lines.append("obstacle " + ("none" if f["obstacle_cm"] is None
-                                         else f"{f['obstacle_cm']} cm"))
+            flags = ((f"  {CYAN}LOST{RESET}" if f["line_lost"] else "")
+                     + (f"  {YELLOW}CROSSING{RESET}" if f["crossing"] else ""))
+            lines.append(f"  right  {f['ir_edge']:4d} {bar(f['ir_edge'], 4095)}   "
+                         f"middle {f['ir_center']:4d} {bar(f['ir_center'], 4095)}")
+            lines.append(f"  error {f['line_error']:+3d} "
+                         f"{centre_bar(-f['line_error'], 15)}{flags}")
+            compass = math.degrees(math.atan2(f["mag_x"], -f["mag_y"])) % 360
+            lines.append(f"  speed  L {f['speed_left_mm_s']:4d}  R {f['speed_right_mm_s']:4d} mm/s"
+                         f"     distance {t['distance_cm'] if t else '-'} cm"
+                         f"     compass {compass:3.0f} deg (raw)")
         else:
-            lines += ["(no live data yet: is the car on WiFi and the broker running?)"] + [""] * 6
-        lines.append("")
-        lines.append("last barcode capture: " + (car.last_capture or "none yet"))
-        lines.append("")
-        lines.append("EVENTS (newest first)")
-        events = list(car.events)
+            lines += [f"  {DIM}(no live data: car on WiFi? broker running?){RESET}", "", ""]
+
+        # Barcode.
+        lines.append(section("BARCODE"))
+        if f:
+            reading = f"   {YELLOW}{BOLD}READING BARCODE{RESET}" if f["barcode_busy"] else ""
+            lines.append(f"  sensor {f['ir_outer']:4d} {bar(f['ir_outer'], 4095)}{reading}")
+        else:
+            lines.append("")
+        lines.append(f"  last read: {stamp(car.last_read)}")
+        lines.append(f"  recent:    {'  '.join(car.reads) if car.reads else '-'}"
+                     f"   {DIM}(newest first, ? = not read){RESET}")
+
+        # Hump / ramp.
+        lines.append(section("HUMP / RAMP HEIGHT"))
+        if f:
+            shaking = f"  {DIM}(shaking){RESET}" if not f["steady"] else ""
+            lines.append(f"  now:     lift {BOLD}{f['lift_mm']:4.1f} mm{RESET}"
+                         f"   roll {f['roll_deg']:+5.1f} deg{shaking}")
+        else:
+            lines.append("")
+        lines.append(f"  last:    {stamp(car.last_hump)}")
+        lines.append(f"  highest this run: {BOLD}{t['highest_hump_mm'] if t else '-'} mm{RESET}")
+
+        # Obstacle.
+        lines.append(section("OBSTACLE"))
+        if not f:
+            ahead = "-"
+        elif f["obstacle_cm"] is None:
+            ahead = "nothing"
+        else:
+            ahead = f"{f['obstacle_cm']} cm"
+        lines.append(f"  ahead:     {BOLD}{ahead}{RESET}")
+        lines.append(f"  last scan: {stamp(car.last_obstacle)}")
+
+        # Events.
+        lines.append(section("EVENTS (newest first)"))
+        events = ["  " + e for e in car.events]
+        log_dir, frames = "logs/" + os.path.basename(car.log_dir), car.frames
     lines += events + [""] * (LOG_LINES - len(events))
-    lines.append("")
-    lines.append("keys: g = START   space/x = STOP   q = quit" if msvcrt
-                 else "Ctrl+C to quit")
-    sys.stdout.write("\x1b[H" + "\n".join(line[:110].ljust(110) for line in lines) + "\x1b[J")
+    if msvcrt:
+        lines.append(f"{DIM}keys: g START  space STOP  l/r/u turn test (idle)  q quit   "
+                     f"saving to {log_dir} ({frames} frames){RESET}")
+    else:
+        lines.append(f"{DIM}Ctrl+C to quit   saving to {log_dir}{RESET}")
+    sys.stdout.write("\x1b[H" + "\n".join(fit(line) for line in lines) + "\x1b[J")
     sys.stdout.flush()
 
 
@@ -250,13 +346,19 @@ def main():
     except AttributeError:                    # paho-mqtt 1.x
         client = mqtt.Client()
     client.on_message = on_message
+
+    def on_connect(*_args):
+        # (Re)subscribe on every connection: after a broker restart paho
+        # reconnects by itself but forgets the subscription (17 Nov).
+        client.subscribe("robocar/#")
+
+    client.on_connect = on_connect
     try:
         client.connect(broker)
     except OSError as error:
         print(f"cannot reach the broker at {broker}: {error}")
         print("start it first: double-click tools/start_broker.cmd")
         return 1
-    client.subscribe("robocar/#")
     client.loop_start()
 
     os.system("")                             # Windows: enable ANSI colours/cursor
@@ -272,11 +374,16 @@ def main():
                     client.publish(command_topic[0], df.command(["START"]), qos=1)
                     with car.lock:
                         car.note("sent START")
+                elif key in ("l", "r", "u"):
+                    nav = {"l": "LEFT", "r": "RIGHT", "u": "UTURN"}[key]
+                    client.publish(command_topic[0], df.command(["NAV", nav]), qos=1)
+                    with car.lock:
+                        car.note(f"sent TURN TEST {nav} (car must be IDLE)")
                 elif key in (" ", "x"):
                     client.publish(command_topic[0], df.command(["STOP"]), qos=1)
                     with car.lock:
                         car.note("sent STOP")
-            time.sleep(0.1)
+            time.sleep(REFRESH_S)
     except KeyboardInterrupt:
         pass
     finally:
