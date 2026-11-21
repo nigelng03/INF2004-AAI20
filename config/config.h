@@ -89,6 +89,13 @@
 #define LINE_GLIMPSE            0.2f
 #define OFF_TRACK_LEVEL         0.9f
 #define OFF_TRACK_MS            600u
+/* Pick-up stop (end of demo): every IR sensor dark (no surface) for
+ * PICKUP_DARK_MS while level or tilted beyond PICKUP_TILT_DEG, or for
+ * PICKUP_MAX_DARK_MS whatever the tilt (see vehicle_controller/pickup.h).
+ */
+#define PICKUP_DARK_MS          400u
+#define PICKUP_MAX_DARK_MS      1200u
+#define PICKUP_TILT_DEG         12.0f   /* Ramp: ~5 deg roll, ~4 pitch.    */
 
 #define TUNED_AT_MM_PER_COUNT   0.5f    /* Line speeds below were tuned here. */
 #define FOLLOW_SPEED_MM_S       150.0f

@@ -8,8 +8,8 @@ gcc -std=c11 -Wall -Wextra -Werror -DHOST_TEST \
     -Iconfig -Irtos -Idrivers/board \
     -Isubsystems/buddy1_wifi_telemetry -Isubsystems/buddy2_motion_control \
     -Isubsystems/buddy3_line_barcode -Isubsystems/buddy4_imu_terrain \
-    -Isubsystems/buddy5_obstacle_avoidance \
-    tests/host/host_tests.c \
+    -Isubsystems/buddy5_obstacle_avoidance -Ivehicle_controller \
+    tests/host/host_tests.c vehicle_controller/pickup.c \
     subsystems/buddy3_line_barcode/code39.c subsystems/buddy3_line_barcode/line_logic.c \
     subsystems/buddy3_line_barcode/barcode_scan.c \
     subsystems/buddy4_imu_terrain/hump.c \

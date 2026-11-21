@@ -188,6 +188,7 @@ line_logic_update (line_logic_t * p_logic, uint16_t const * p_raw,
     status.f.crossing = b_crossing;
     status.f.junction = p_logic->junction_pending;
     p_logic->junction_pending = false;              /* One-shot. */
+    status.f.dark      = p_logic->dark;
     status.f.off_track = (p_logic->dark)
                          && ((now_ms - p_logic->dark_since_ms)
                              >= OFF_TRACK_MS);

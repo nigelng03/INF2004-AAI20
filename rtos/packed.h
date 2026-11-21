@@ -81,7 +81,8 @@ typedef enum
     STOP_NONE = 0,
     STOP_USER,
     STOP_LINE_LOST,
-    STOP_OFF_TRACK,
+    STOP_PICKED_UP,      /* Every IR sensor saw no surface: lifted off  */
+                         /* the track (end of demo) or off the mat.     */
     STOP_STALL,
     STOP_COLLISION,
     STOP_BARCODE,
@@ -192,7 +193,7 @@ typedef union
         uint32_t off_track  : 1;   /* Every sensor dark for OFF_TRACK_MS. */
         uint32_t calibrated : 1;
         uint32_t seq        : 8;   /* Increments each update (wraps).     */
-        uint32_t reserved   : 1;
+        uint32_t dark       : 1;   /* Every sensor dark right now.        */
     } f;
     uint32_t raw;
 } packed_line_status_t;

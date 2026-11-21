@@ -18,6 +18,7 @@
 #include "line_logic.h"
 #include "motion_calc.h"
 #include "obstacle_profile.h"
+#include "pickup.h"
 #include "packed.h"
 
 #define TEXT_MAX        8u
@@ -78,6 +79,7 @@ static int32_t host_drive_over(float32_t height, float32_t length,
 static int32_t host_speed_up_blip(float32_t fake_deg, float32_t length);
 static void    host_test_hump(void);
 static void    host_test_side_ramp(void);
+static void    host_test_pickup(void);
 static int32_t host_replay_ramp(int16_t const * p_roll, uint32_t count,
                                 float32_t level, hump_lift_t * p_lift,
                                 packed_hump_result_t * p_last);
@@ -111,6 +113,7 @@ main (void)
         {"barcode scan", host_test_barcode_scan},
         {"hump", host_test_hump},
         {"side ramp", host_test_side_ramp},
+        {"pick-up", host_test_pickup},
         {"obstacle profile", host_test_obstacle},
         {"motion calc", host_test_motion_calc},
         {"line logic", host_test_line},
@@ -1307,6 +1310,86 @@ host_replay_ramp (int16_t const * p_roll, uint32_t count, float32_t level,
 }
 
 /*!
+ * @brief Feed the pick-up detector a constant input from from_ms to to_ms
+ * (10 ms steps, like the controller).
+ *
+ * @param[in,out] p_pickup   The detector.
+ * @param[in]     b_dark     Every IR sensor dark.
+ * @param[in]     b_on_ramp  IMU "on a ramp".
+ * @param[in]     tilt_deg   Tilt.
+ * @param[in]     from_ms    First sample time.
+ * @param[in]     to_ms      Last sample time.
+ *
+ * @return The time of the first "picked up", or 0 if none.
+ */
+static uint32_t
+host_pickup_run (pickup_t * p_pickup, bool b_dark, bool b_on_ramp,
+                 float32_t tilt_deg, uint32_t from_ms, uint32_t to_ms)
+{
+    uint32_t first = 0u;
+
+    for (uint32_t time_ms = from_ms; time_ms <= to_ms; time_ms += 10u)
+    {
+        if ((pickup_update(p_pickup, b_dark, b_on_ramp, tilt_deg, time_ms))
+            && (0u == first))
+        {
+            first = time_ms;
+        }
+    }
+
+    return (first);
+}
+
+/*!
+ * @brief Pick-up stop: level lift, tilted lift (the 17 Nov bug), hump.
+ */
+static void
+host_test_pickup (void)
+{
+    pickup_t pickup;
+    uint32_t first;
+
+    /* Lifted level: stops 400 ms after the sensors go dark. */
+    pickup_init(&pickup, 400u, 1200u, 12.0f);
+    CHECK(0u == host_pickup_run(&pickup, false, false, 0.0f, 0u, 1000u));
+    first = host_pickup_run(&pickup, true, false, 0.0f, 1010u, 3000u);
+    CHECK((first >= 1410u) && (first <= 1420u));
+
+    /* Lifted and tilted 20 deg (the IMU calls that "on a ramp"): the old
+     * check never stopped; now 400 ms.
+     */
+    pickup_init(&pickup, 400u, 1200u, 12.0f);
+    first = host_pickup_run(&pickup, true, true, 20.0f, 0u, 3000u);
+    CHECK((first >= 400u) && (first <= 410u));
+
+    /* Lifted, tilted only a little (hump-like): 1.2 s at the latest. */
+    pickup_init(&pickup, 400u, 1200u, 12.0f);
+    first = host_pickup_run(&pickup, true, true, 6.0f, 0u, 3000u);
+    CHECK((first >= 1200u) && (first <= 1210u));
+
+    /* A hump: dark for 0.8 s at 6 deg, then the track again: no stop. */
+    pickup_init(&pickup, 400u, 1200u, 12.0f);
+    CHECK(0u == host_pickup_run(&pickup, true, true, 6.0f, 0u, 800u));
+    CHECK(0u == host_pickup_run(&pickup, false, false, 0.0f, 810u, 2000u));
+
+    /* A crossing line (all dark for 150 ms) or flickering darkness: no
+     * stop; the time restarts whenever any sensor sees the surface.
+     */
+    pickup_init(&pickup, 400u, 1200u, 12.0f);
+    CHECK(0u == host_pickup_run(&pickup, true, false, 0.0f, 0u, 150u));
+
+    for (uint32_t step = 0u; step < 10u; step++)
+    {
+        uint32_t start = 200u + (step * 400u);
+
+        CHECK(0u == host_pickup_run(&pickup, false, false, 0.0f, start,
+                                    start + 50u));
+        CHECK(0u == host_pickup_run(&pickup, true, false, 0.0f,
+                                    start + 60u, start + 390u));
+    }
+}
+
+/*!
  * @brief Side ramp under one wheel: lift = track x tan|roll|.
  */
 static void
@@ -1690,7 +1773,7 @@ host_test_frames (void)
     };
     frame_telemetry_t sent =
     {
-        .seq = 200u, .state = STATE_FOLLOW, .stop_reason = STOP_OFF_TRACK,
+        .seq = 200u, .state = STATE_FOLLOW, .stop_reason = STOP_PICKED_UP,
         .pending_nav = NAV_RIGHT, .faults = FAULT_IMU | FAULT_WIFI_LOST,
         .speed_left = -321, .speed_right = 1023, .distance_cm = 54321u,
         .line_error = -15, .line_lost = true, .crossing = false,
@@ -1706,7 +1789,7 @@ host_test_frames (void)
     memset(&got, 0, sizeof(got));
     CHECK(frame_unpack_telemetry(buf, &got));
     CHECK((200u == got.seq) && (STATE_FOLLOW == got.state)
-          && (STOP_OFF_TRACK == got.stop_reason));
+          && (STOP_PICKED_UP == got.stop_reason));
     CHECK((NAV_RIGHT == got.pending_nav)
           && ((FAULT_IMU | FAULT_WIFI_LOST) == got.faults));
     CHECK((-321 == got.speed_left) && (1023 == got.speed_right)

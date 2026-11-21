@@ -41,6 +41,7 @@ add_executable(robocar
     rtos/faults.c
     rtos/console.c
     vehicle_controller/controller.c
+    vehicle_controller/pickup.c
     drivers/board/gpio_irq.c
     drivers/board/storage.c
     drivers/board/ui.c

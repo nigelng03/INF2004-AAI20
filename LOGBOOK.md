@@ -1,5 +1,24 @@
 # Logbook
 
+## 2026-11-21 - Pick-up stop (end of demo)
+
+Rubric: stop the motors when the car is picked up. The old check stopped with
+`STOP_OFF_TRACK` when every IR sensor read dark (no surface) for 600 ms, but only
+while the IMU did not say "on a ramp" (so a hump, where the front lifts, does not
+stop the car). A car lifted by hand is nearly always tilted, so it never stopped
+(17 Nov: "suppressed while tilted"). It was also only checked in FOLLOW and LOST, not
+during blocking moves (turns, bypass, test drive).
+
+Now (`vehicle_controller/pickup.c`, host-tested): picked up = every IR sensor dark for
+`PICKUP_DARK_MS` (400) while level or tilted beyond `PICKUP_TILT_DEG` (12; the ramp
+tilts ~5), or for `PICKUP_MAX_DARK_MS` (1200) at any tilt (no hump keeps every
+sensor dark that long). Checked every 10 ms in FOLLOW / LOST / AVOID and inside
+every blocking move (through `controller_abort_requested`), so a lift also stops a
+turn or the bypass. Stop reason renamed `STOP_OFF_TRACK` -> `STOP_PICKED_UP` (same
+value 3, so no frame change; the decoder shows PICKED_UP); the console prints
+"PICKED UP: motors stopped (end of demo)". Line status gained a `dark` bit (the last
+spare). 185 checks. Not yet tried on the car.
+
 ## 2026-11-17 - Track: compass turns, obstacle detour, barcode A/S, junctions
 
 All tested on the track with tools/live.py; recordings in logs/ (not in git).
@@ -59,7 +78,7 @@ Console `m` prints the raw compass.
 **Known issues.** Unplugging USB restarts the car (power dip): wait for car
 ONLINE. The amqtt broker sometimes keeps a dead connection after the car
 restarts: restart the broker. Pick-up stop (rubric item) is suppressed while
-tilted; not fixed.
+tilted; not fixed (fixed 21 Nov, see above).
 
 158 host checks, 0 BARR-C findings, clean build.
 

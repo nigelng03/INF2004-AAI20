@@ -155,6 +155,10 @@ check, flash-stored calibration, WiFi + MQTT both directions (14-byte telemetry 
   (turned eyes-across, height where white reads lowest but clears the ramp).
 - **Junction after A/B/C**: was missed at a + crossing; confirm distance now
   5 mm. Re-test the left turn after A.
+- **Pick-up stop** (21 Nov, not yet tried on the car): lifting the car stops the
+  motors within 0.4 s (level or tilted > 12 deg) or 1.2 s (slightly tilted), in any
+  moving state and during turns / bypass; stop reason PICKED_UP. Settings
+  `PICKUP_*` in config.h, logic in `vehicle_controller/pickup.c`.
 
 ## Open decisions / next work
 1. **RTOS choice**: the team README says **µT-Kernel**; this branch uses **FreeRTOS**

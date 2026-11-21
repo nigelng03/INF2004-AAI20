@@ -19,6 +19,7 @@
 #include "line.h"
 #include "motion.h"
 #include "motion_calc.h"
+#include "pickup.h"
 #include "scanner.h"
 #include "storage.h"
 #include "telemetry.h"
@@ -27,6 +28,7 @@
 #define EVENT_QUEUE_LENGTH     32u
 #define SERVO_TEST_MASK        0xFFu
 #define SERVO_TEST_OFFSET      128
+#define PICKUP_TENTHS          10.0f   /* Tilt fields are in 0.1 deg. */
 #define SCAN_REPORT_POINTS     32u
 #define CONTROLLER_STACK_WORDS 2048u
 #define REPORT_CHARS           160u
@@ -101,6 +103,8 @@ static QueueHandle_t      gh_events;          /* Events (.raw), 16 deep. */
 static volatile uint32_t  g_status;           /* packed_controller_status_t. */
 static controller_state_t g_ctrl;
 static volatile bool       gb_stop_now;   /* Remote STOP, set by telemetry. */
+static pickup_t            g_pickup;      /* Controller task only.          */
+static bool                gb_picked_up;  /* A move was aborted: lifted.    */
 /* Last motion-calibration result, kept in RAM so the USB console can show
  * it after the car is plugged back in (calibration is done without USB).
  */
@@ -112,6 +116,7 @@ static void        controller_publish_status(void);
 static void        controller_set_state(packed_vehicle_state_t state,
                                         packed_stop_reason_t reason);
 static bool        controller_abort_requested(void);
+static bool        controller_picked_up(void);
 static float32_t   controller_tuned(float32_t speed);
 static void        controller_stop(packed_stop_reason_t reason);
 static void        controller_end_crossing(void);
@@ -169,6 +174,8 @@ controller_init (void)
     g_ctrl.state        = STATE_IDLE;
     g_ctrl.last_barcode = CODE39_NO_SYMBOL;
     g_ctrl.speed_scale  = 1.0f;
+    pickup_init(&g_pickup, PICKUP_DARK_MS, PICKUP_MAX_DARK_MS,
+                PICKUP_TILT_DEG);
 
     if (storage_load(&stored))
     {
@@ -334,7 +341,42 @@ controller_set_state (packed_vehicle_state_t state,
 static bool
 controller_abort_requested (void)
 {
-    return ((ui_any_pressed()) || (g_ctrl.remote_stop) || (gb_stop_now));
+    return ((ui_any_pressed()) || (g_ctrl.remote_stop) || (gb_stop_now)
+            || (controller_picked_up()));
+}
+
+/*!
+ * @brief Has the car been lifted off the track? (Updates the detector;
+ * call it often while the motors may run, including inside blocking moves
+ * through controller_abort_requested.)
+ *
+ * @return true if picked up (gb_picked_up is then set for controller_stop).
+ */
+static bool
+controller_picked_up (void)
+{
+    packed_line_status_t line  = line_get_status();
+    packed_imu_status_t  imu   = imu_get_status();
+    packed_imu_tilt_t    tilt  = imu_get_tilt();
+    float32_t            pitch = packed_sign_extend(tilt.f.pitch_10th_deg,
+                                                    IMU_TILT_BITS)
+                                 / PICKUP_TENTHS;
+    float32_t            roll  = packed_sign_extend(tilt.f.roll_10th_deg,
+                                                    IMU_TILT_BITS)
+                                 / PICKUP_TENTHS;
+    bool                 b_picked;
+
+    b_picked = pickup_update(&g_pickup, (0u != line.f.dark),
+                             (0u != imu.f.on_ramp),
+                             fmaxf(fabsf(pitch), fabsf(roll)),
+                             controller_now_ms());
+
+    if (b_picked)
+    {
+        gb_picked_up = true;
+    }
+
+    return (b_picked);
 }
 
 /*!
@@ -379,7 +421,19 @@ static void
 controller_stop (packed_stop_reason_t reason)
 {
     motion_stop();
+
+    if (gb_picked_up)
+    {
+        reason = STOP_PICKED_UP;      /* A move was aborted by the lift. */
+    }
+
+    gb_picked_up = false;
     controller_set_state(STATE_STOPPED, reason);
+
+    if (STOP_PICKED_UP == reason)
+    {
+        printf("PICKED UP: motors stopped (end of demo)\n");
+    }
 
     while (ui_any_pressed())
     {
@@ -1025,6 +1079,7 @@ controller_start (void)
     g_ctrl.crossing        = false;
     g_ctrl.obstacle_paused = false;
     g_ctrl.max_hump_mm     = 0u;      /* A new run. */
+    gb_picked_up           = false;
     controller_publish_status();
     controller_set_state(STATE_FOLLOW, STOP_NONE);
 }
@@ -1450,7 +1505,8 @@ controller_hold_through_crossing (packed_line_status_t line, float32_t base)
 }
 
 /*!
- * @brief FOLLOW: obstacle, off-track and stall checks, crossings, then
+ * @brief FOLLOW: obstacle and stall checks (pick-up: controller_task),
+ * crossings, then
  * proportional steering.
  */
 static void
@@ -1496,12 +1552,6 @@ controller_state_follow (void)
     else
     {
         /* No obstacle. */
-    }
-
-    if ((!b_busy) && (0u != line.f.off_track) && (!b_ramp))
-    {
-        controller_stop(STOP_OFF_TRACK);
-        b_busy = true;
     }
 
     if ((!b_busy)
@@ -1617,11 +1667,7 @@ controller_state_lost (void)
 
     ui_show(UI_CYAN);
 
-    if ((0u != line.f.off_track) && (0u == imu_get_status().f.on_ramp))
-    {
-        controller_stop(STOP_OFF_TRACK);
-    }
-    else if ((line.f.edge >= EDGE_BLACK_LEVEL)
+    if ((line.f.edge >= EDGE_BLACK_LEVEL)
              || (line.f.center >= EDGE_BLACK_LEVEL))
     {
         line_request_reset();
@@ -1744,6 +1790,7 @@ controller_task (void * p_arg)
         ui_press_t cal_press;
         uint32_t   raw;
         bool       b_driving;
+        bool       b_moving;
 
         vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
         go_press  = ui_button_update(UI_BUTTON_GO);
@@ -1758,8 +1805,13 @@ controller_task (void * p_arg)
 
         b_driving = (STATE_FOLLOW == g_ctrl.state)
                     || (STATE_LOST == g_ctrl.state);
+        b_moving  = (b_driving) || (STATE_AVOID == g_ctrl.state);
 
-        if (b_driving && (controller_abort_requested()))
+        if (b_moving && (controller_picked_up()))
+        {
+            controller_stop(STOP_PICKED_UP);
+        }
+        else if (b_driving && (controller_abort_requested()))
         {
             controller_stop(STOP_USER);
         }
