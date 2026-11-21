@@ -16,6 +16,9 @@
  *   v  servo test: 'v' then an angle and Enter (for example v-30), while
  *      IDLE the sensor turns there slowly (+ = left); limited to
  *      +-SERVO_LIMIT_DEG
+ *   u  turn test: 'u' then an angle and Enter (for example u90), while
+ *      IDLE the car turns on the spot with the turn the barcode and the
+ *      obstacle bypass use (+ = left), to check the track width
  *   c  record the 3 IR sensors every 4 ms for 8 s and print the samples
  *      (tools/console.py capture saves them to a file)
  *   i  print the IMU tilt every 20 ms (pitch, roll, one-wheel lift) for up
@@ -58,6 +61,8 @@
 #define NUMBER_WAIT_US      300000u
 #define DECIMAL             10
 #define SERVO_OFFSET        128
+#define TURN_LIMIT_DEG      360
+#define TURN_OFFSET         512
 
 static char const * const g_state_names[STATE_COUNT] =
 {
@@ -548,6 +553,17 @@ console_task (void * p_arg)
             event.f.payload = (uint32_t) (angle + SERVO_OFFSET);
             (void) controller_post_event(event);
         }
+        else if ('u' == key)
+        {
+            packed_controller_event_t event = { .raw = 0u };
+            int32_t                   angle = console_read_number();
+
+            angle = packed_clamp_i32(angle, -TURN_LIMIT_DEG, TURN_LIMIT_DEG);
+            event.f.type    = EVT_TURN_TEST;
+            /* Cast: angle + 512 is 152..872 here. */
+            event.f.payload = (uint32_t) (angle + TURN_OFFSET);
+            (void) controller_post_event(event);
+        }
         else if ('o' == key)
         {
             packed_controller_event_t event = { .raw = 0u };
@@ -571,7 +587,8 @@ console_task (void * p_arg)
                    "j = tilt from the last test drive, "
                    "t = barcode test drive (moves the car!), "
                    "o = obstacle scan test (no driving), "
-                   "v<angle> = point the ultrasonic (e.g. v-30)\n");
+                   "v<angle> = point the ultrasonic (e.g. v-30), "
+                   "u<angle> = turn the car (e.g. u90)\n");
         }
         else
         {

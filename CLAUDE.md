@@ -48,6 +48,8 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
      edges, bypass side); the profile also goes out as an MQTT `OBSTACLE` event.
    - `python tools/console.py servo 30`: turn the ultrasonic slowly to 30 deg left
      (`servo -30` right, `servo 0` straight), to check it clears the board above it.
+   - `python tools/console.py turn 90`: turn on the spot 90 deg left (`turn -90` right,
+     `turn 360` full circle) with the barcode / bypass turn, to check the track width.
    - `python tools/console.py imulog`: the 6 s of tilt the car recorded during its last
      test drive (GP20 + GP21, no USB needed while it drives), saved the same way.
      The car also prints `HUMP (one wheel, side ramp) peak N mm ...` when a ramp ends.

@@ -25,6 +25,10 @@
   python tools/console.py servo 30 turn the ultrasonic to 30 deg LEFT (servo
                                    -30 = right, servo 0 = straight); slow,
                                    limited to +-45, car must be IDLE
+  python tools/console.py turn 90  turn the car 90 deg LEFT on the spot (turn -90
+                                   = right, turn 360 = a full circle) with the
+                                   turn the barcode and obstacle code use; to
+                                   check the track width. Car must be IDLE.
   python tools/console.py imulog   save the tilt the car recorded during its
                                    last test drive (GP20 + GP21, no USB
                                    needed during the drive) to imu_<time>.txt
@@ -234,6 +238,17 @@ def main(cmds):
                 while time.time() < deadline and "SERVO END" not in text:
                     text += s.read(4096).decode(errors="replace")
                 print(text.replace("SERVO END", "").strip())
+                continue
+            if c == "turn":
+                angle = cmds[i + 1] if i + 1 < len(cmds) else "90"
+                skip = i + 1 < len(cmds)
+                s.reset_input_buffer()
+                s.write(f"u{int(angle)}\n".encode())
+                text = ""
+                deadline = time.time() + 20
+                while time.time() < deadline and "TURN END" not in text:
+                    text += s.read(4096).decode(errors="replace")
+                print(text.replace("TURN END", "").strip())
                 continue
             if c == "scan":
                 scan(s)

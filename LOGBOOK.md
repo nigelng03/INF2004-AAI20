@@ -1,5 +1,15 @@
 # Logbook
 
+## 2026-11-10 — Spin step: 72-73 mm twice
+
+Motion calibration on the car: distance step 0.3097 mm/count (wall 79 -> 25 cm,
+1744 counts, fine). Spin step twice, once on a short line at home and once on a long
+straight line: 71.9 mm and 73.2 mm (395 counts between the two line sightings),
+both "OK" (60-250 mm). The two agree, but 73 mm is smaller than the wheels look apart
+in the photos. If the real track is 120-130 mm, a 90 deg turn now comes out at only
+50-55 deg. Not resolved yet: added console `u<angle>` / `console.py turn 90` to turn
+on the spot with the same turn the barcode and bypass use, to see the real angle.
+
 ## 2026-11-05 — Box beside the bottle, on the car
 
 New firmware on the car. Bottle alone: 22 cm, both sides open, LEFT (smaller move).

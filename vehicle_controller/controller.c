@@ -25,6 +25,9 @@
 #include "ui.h"
 
 #define EVENT_QUEUE_LENGTH     32u
+#define TURN_TEST_MASK         0x3FFu
+#define TURN_TEST_OFFSET       512
+#define TURN_TEST_PAUSE_MS     500u
 #define SERVO_TEST_MASK        0xFFu
 #define SERVO_TEST_OFFSET      128
 #define SCAN_REPORT_POINTS     32u
@@ -1218,6 +1221,32 @@ controller_handle_event (packed_controller_event_t event)
 
         case EVT_REMOTE_CMD:
             controller_handle_remote(event);
+        break;
+
+        case EVT_TURN_TEST:
+            if (STATE_IDLE == g_ctrl.state)
+            {
+                /* Cast: the payload is a 10-bit angle + 512 (0..1023). */
+                int32_t angle = (int32_t) (event.f.payload & TURN_TEST_MASK)
+                                - TURN_TEST_OFFSET;
+                float32_t mm_per_count;
+                float32_t track_mm;
+
+                motion_get_calibration(&mm_per_count, &track_mm);
+                printf("TURN TEST %" PRId32 " deg (+ = left) at %.0f mm/s, "
+                       "track %.1f mm\n", angle, TURN_SPEED_MM_S, track_mm);
+                ui_beep(1u, 120u, 1800u);
+                vTaskDelay(pdMS_TO_TICKS(TURN_TEST_PAUSE_MS));
+                /* Cast: angle is -360..360. */
+                (void) motion_turn((float32_t) angle, TURN_SPEED_MM_S,
+                                   controller_abort_requested);
+                motion_stop();
+                printf("TURN END\n");
+            }
+            else
+            {
+                printf("TURN TEST ignored: only while IDLE\nTURN END\n");
+            }
         break;
 
         case EVT_SERVO_TEST:

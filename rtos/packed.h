@@ -340,6 +340,7 @@ typedef enum
     EVT_OBSTACLE,        /* Payload = obstacle profile .raw (28 bits). */
     EVT_SCAN_TEST,       /* Payload = 0 (console 'o': scan, no moving).*/
     EVT_SERVO_TEST,      /* Payload = angle + 128 (console 'v': 8 bits).*/
+    EVT_TURN_TEST,       /* Payload = angle + 512 (console 'u': 10 bits)*/
     EVT_COUNT
 } packed_event_type_t;
 #define EVENT_TYPE_BITS 4u
