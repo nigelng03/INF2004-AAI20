@@ -1,5 +1,33 @@
 # Logbook
 
+## 2026-11-24 - Compass recalibrated, examiner's barcode list from the dashboard
+
+**Compass.** The left turn test turned visibly more than 90 deg although the
+compass said 91. In the recording the corrected field was only 0.26-0.32 of the
+calibrated size: the hard-iron values from 17 Nov did not fit where we tested.
+Recalibrated from one slow full turn by hand on the mat (ellipse fit, all
+directions covered, fit radius 0.87-1.10): centre (149, -97) mG, radius
+365 x 373 (was 118, -190, 542, 534). With the new values the earlier left turn
+works out at ~137 deg, which matches what we saw. **Recalibrate where you test
+or demo** (spin the car once by hand with the dashboard running, then fit the
+mag_x/mag_y columns of live.csv). Turn test with the new values: still to do.
+
+**Barcode list from the dashboard.** The examiner chooses on the day which
+letters do what (several letters, any of left / right / straight / U-turn).
+live.py key `k`: type pairs, e.g. `M L, Q L, X R, B U`, Enter. The car keeps
+one action per letter A-Z (`barcode_set_letters`), confirms the list it uses on
+`.../m`, and the dashboard shows it ("LEFT M Q  RIGHT X ..."). The list is a
+retained MQTT message, so the car gets it back after a restart (unplugging USB).
+An invalid list is refused (the old one stays). Tested on the car: list sent and
+confirmed in 0.2 s, invalid list refused, list back after a reboot in 7 s.
+Default at power-on: A left, B right, C straight, D U-turn (config.h).
+
+**Also.** Pulled Darius's pick-up stop (main, 21 Nov) and flashed it; after the
+earlier firmware the car was on WiFi but never reached the broker, a reflash
+fixed it.
+
+185 host checks, 0 BARR-C findings, clean build.
+
 ## 2026-11-21 - Pick-up stop (end of demo)
 
 Rubric: stop the motors when the car is picked up. The old check stopped with

@@ -41,6 +41,38 @@ STALE_S = 1.0
 WIDTH = 100
 REFRESH_S = 0.2
 READ_PAIR_S = 15.0                  # a message and a recording of one read
+ACTIONS = {"L": "LEFT", "R": "RIGHT", "S": "STRAIGHT", "U": "UTURN"}
+LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def parse_letters(text):
+    """Key k: 'M L, Q L, X R' (letter then L/R/S/U, any spacing) ->
+    (26-char table for the car, None) or (None, why not)."""
+    chars = [c for c in text.upper() if c.isalpha()]
+    if not chars:
+        return None, "type pairs: letter then L/R/S/U, e.g.  M L, Q L, X R"
+    if len(chars) % 2:
+        return None, f"'{chars[-1]}' needs an instruction (L/R/S/U)"
+    table = ["-"] * len(LETTERS)
+    for letter, action in zip(chars[0::2], chars[1::2]):
+        if action not in ACTIONS:
+            return None, f"{letter} {action}: the instruction must be L, R, S or U"
+        i = LETTERS.index(letter)
+        if table[i] not in ("-", action):
+            return None, f"{letter} is given two instructions"
+        table[i] = action
+    return "".join(table), None
+
+
+def describe(table):
+    """26-char table -> 'LEFT M Q   RIGHT X   UTURN B' (actions with letters)."""
+    groups = []
+    for code, name in ACTIONS.items():
+        letters = [l for l, a in zip(LETTERS, table) if a == code]
+        if letters:
+            groups.append(f"{name} {' '.join(letters)}")
+    return "   ".join(groups) or "no letters act"
+
 
 # ANSI colours (Windows Terminal / VS Code terminal).
 BOLD, DIM, RESET = "\x1b[1m", "\x1b[2m", "\x1b[0m"
@@ -80,6 +112,10 @@ class Car:
         self.read_at = 0.0                           # and when (pc time)
         self.last_hump = None                        # (text, time)
         self.last_obstacle = None                    # (text, time)
+        self.letters = None                          # letters the car uses
+        self.letters_sent = None                     # letters sent this session
+        self.entry = None                            # key k: letters typed so far
+        self.entry_error = ""
 
     def note(self, text):
         stamp = time.strftime("%H:%M:%S")
@@ -269,6 +305,13 @@ def draw(car, broker):
             lines.append(f"  sensor {f['ir_outer']:4d} {bar(f['ir_outer'], 4095)}{reading}")
         else:
             lines.append("")
+        if car.letters and len(car.letters) == len(LETTERS):
+            waiting = (f"   {YELLOW}(sent, waiting for the car){RESET}"
+                       if car.letters_sent and car.letters_sent != car.letters else "")
+            lines.append(f"  letters:   {BOLD}{describe(car.letters)}{RESET}"
+                         f"   {DIM}(k to change){RESET}{waiting}")
+        else:
+            lines.append(f"  letters:   {DIM}(car has not reported them yet){RESET}")
         lines.append(f"  last read: {stamp(car.last_read)}")
         lines.append(f"  recent:    {'  '.join(car.reads) if car.reads else '-'}"
                      f"   {DIM}(newest first, ? = not read){RESET}")
@@ -300,8 +343,16 @@ def draw(car, broker):
         events = ["  " + e for e in car.events]
         log_dir, frames = "logs/" + os.path.basename(car.log_dir), car.frames
     lines += events + [""] * (LOG_LINES - len(events))
-    if msvcrt:
-        lines.append(f"{DIM}keys: g START  space STOP  l/r/u turn test (idle)  q quit   "
+    if msvcrt and car.entry is not None:
+        table, why = parse_letters(car.entry)
+        lines.append(f"{YELLOW}{BOLD}SET LETTERS{RESET} letter + L/R/S/U, e.g. M L, Q L, X R"
+                     f"   (Enter = send, Esc = cancel, unlisted letters do nothing)")
+        lines.append(f"  > {BOLD}{car.entry}{RESET}_")
+        lines.append(f"  = {GREEN}{describe(table)}{RESET}" if table else
+                     f"  {RED if car.entry_error else DIM}{car.entry_error or why}{RESET}")
+    elif msvcrt:
+        lines.append(f"{DIM}keys: g START  space STOP  l/r/u turn test (idle)  "
+                     f"k set letters  q quit   "
                      f"saving to {log_dir} ({frames} frames){RESET}")
     else:
         lines.append(f"{DIM}Ctrl+C to quit   saving to {log_dir}{RESET}")
@@ -334,6 +385,12 @@ def main():
                     car.on_barcode_part(df.barcode_part(msg.payload))
                 elif kind == "br":
                     car.on_raw_part(df.barcode_raw_part(msg.payload))
+                elif kind == "m":
+                    car.letters = msg.payload.decode("ascii", "replace")
+                    if len(car.letters) == len(LETTERS):
+                        car.note("car letters: " + describe(car.letters))
+                elif kind == "map":
+                    pass                      # our own request (retained)
                 elif kind == "s":
                     car.online = msg.payload == b"\x01"
                     car.note("car " + ("online" if car.online else "OFFLINE"))
@@ -347,10 +404,17 @@ def main():
         client = mqtt.Client()
     client.on_message = on_message
 
+    def send_letters(letters):
+        # Retained: the broker gives them to the car again after it restarts.
+        topic = command_topic[0].rsplit("/", 1)[0] + "/map"
+        client.publish(topic, letters.encode("ascii"), qos=1, retain=True)
+
     def on_connect(*_args):
         # (Re)subscribe on every connection: after a broker restart paho
         # reconnects by itself but forgets the subscription (17 Nov).
         client.subscribe("robocar/#")
+        if car.letters_sent:                  # a new broker has lost them
+            send_letters(car.letters_sent)
 
     client.on_connect = on_connect
     try:
@@ -367,7 +431,26 @@ def main():
         while True:
             draw(car, broker)
             if msvcrt and msvcrt.kbhit():
-                key = msvcrt.getwch().lower()
+                key = msvcrt.getwch()
+                if car.entry is not None:
+                    with car.lock:
+                        if key == "\x1b":                   # Esc
+                            car.entry = None
+                        elif key == "\x08":                 # Backspace
+                            car.entry, car.entry_error = car.entry[:-1], ""
+                        elif key == "\r":                   # Enter
+                            table, why = parse_letters(car.entry)
+                            car.entry_error = why or ""
+                            if table:
+                                car.letters_sent = table
+                                send_letters(table)
+                                car.note("sent letters: " + describe(table))
+                                car.entry = None
+                        elif (key.isalpha() or key in " ,") and len(car.entry) < 120:
+                            car.entry, car.entry_error = car.entry + key.upper(), ""
+                    time.sleep(REFRESH_S)
+                    continue
+                key = key.lower()
                 if key == "q":
                     break
                 if key == "g":
@@ -379,6 +462,9 @@ def main():
                     client.publish(command_topic[0], df.command(["NAV", nav]), qos=1)
                     with car.lock:
                         car.note(f"sent TURN TEST {nav} (car must be IDLE)")
+                elif key == "k":
+                    with car.lock:
+                        car.entry, car.entry_error = "", ""
                 elif key in (" ", "x"):
                     client.publish(command_topic[0], df.command(["STOP"]), qos=1)
                     with car.lock:

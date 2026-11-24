@@ -5,6 +5,7 @@
  */
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include "telemetry.h"
 #include "FreeRTOS.h"
@@ -68,6 +69,8 @@
 
 static QueueHandle_t gh_events;            /* Events to publish (.raw).  */
 static volatile bool gb_state_changed;
+static volatile bool gb_in_letters;        /* Message on ".../map".      */
+static volatile bool gb_letters_changed;   /* Announce the letters.      */
 
 #if TELEMETRY_ENABLED
 static mqtt_client_t * gp_client;
@@ -101,6 +104,7 @@ static void telemetry_publish_barcode(void);
 static void telemetry_publish_raw(void);
 static void telemetry_publish_heartbeat(TickType_t now);
 static void telemetry_publish_events(void);
+static void telemetry_publish_letters(void);
 static void telemetry_run(void);
 static void telemetry_task(void * p_arg);
 #endif /* TELEMETRY_ENABLED */
@@ -150,10 +154,11 @@ telemetry_start_task (void)
 
 #if TELEMETRY_ENABLED
 /*!
- * @brief lwIP: a message starts arriving (the topic is always ".../c").
+ * @brief lwIP: a message starts arriving, on ".../c" (a command) or
+ * ".../map" (the barcode letters, from the dashboard).
  *
  * @param[in] p_arg         Unused.
- * @param[in] p_topic       Unused (only one topic is subscribed).
+ * @param[in] p_topic       The topic.
  * @param[in] total_length  Unused.
  */
 static void
@@ -161,8 +166,8 @@ telemetry_incoming_publish_cb (void * p_arg, char const * p_topic,
                                u32_t total_length)
 {
     (void) p_arg;
-    (void) p_topic;
     (void) total_length;
+    gb_in_letters = (0 == strcmp(p_topic, TOPIC_BASE "/map"));
 }
 
 /*!
@@ -181,8 +186,18 @@ telemetry_incoming_data_cb (void * p_arg, u8_t const * p_data, u16_t length,
 
     (void) p_arg;
 
-    if ((0u != (flags & MQTT_DATA_FLAG_LAST))
-        && (frame_unpack_command(p_data, length, &command)))
+    if ((0u != (flags & MQTT_DATA_FLAG_LAST)) && (gb_in_letters))
+    {
+        if (BARCODE_LETTER_COUNT == length)
+        {
+            /* Cast: the payload is one ASCII action code per letter. */
+            (void) barcode_set_letters((char const *) p_data);
+        }
+
+        gb_letters_changed = true;     /* Report what is in use now. */
+    }
+    else if ((0u != (flags & MQTT_DATA_FLAG_LAST))
+             && (frame_unpack_command(p_data, length, &command)))
     {
         packed_controller_event_t event = { .raw = 0u };
 
@@ -217,6 +232,12 @@ telemetry_connection_cb (mqtt_client_t * p_client, void * p_arg,
                                 telemetry_incoming_data_cb, NULL);
         (void) mqtt_subscribe(p_client, TOPIC_BASE "/c", QOS_AT_LEAST_ONCE,
                               NULL, NULL);
+        /* The dashboard keeps the chosen letters on the broker (retained),
+         * so they come back after every restart of the car.
+         */
+        (void) mqtt_subscribe(p_client, TOPIC_BASE "/map", QOS_AT_LEAST_ONCE,
+                              NULL, NULL);
+        gb_letters_changed = true;
         (void) mqtt_publish(p_client, TOPIC_BASE "/s", &g_online_byte,
                             sizeof(g_online_byte), QOS_AT_LEAST_ONCE, RETAIN,
                             NULL, NULL);
@@ -308,6 +329,44 @@ telemetry_publish_qos (char const * p_topic, uint8_t const * p_buf,
     cyw43_arch_lwip_end();
 
     return (b_sent);
+}
+
+/*!
+ * @brief Publish what each letter does on ".../m" (retained): one ASCII
+ * byte per letter A..Z, 'L' left, 'R' right, 'S' straight, 'U' U-turn,
+ * '-' nothing.
+ */
+static void
+telemetry_publish_letters (void)
+{
+    static char g_out[BARCODE_LETTER_COUNT];
+    bool        b_sent = false;
+
+    if (gb_letters_changed)
+    {
+        barcode_get_letters(g_out);
+        cyw43_arch_lwip_begin();
+
+        if ((NULL != gp_client) && (mqtt_client_is_connected(gp_client)))
+        {
+            /* Cast: the letters go out as raw bytes. */
+            b_sent = (ERR_OK == mqtt_publish(gp_client, TOPIC_BASE "/m",
+                                             (uint8_t const *) g_out,
+                                             BARCODE_LETTER_COUNT,
+                                             QOS_AT_LEAST_ONCE, RETAIN,
+                                             NULL, NULL));
+        }
+
+        cyw43_arch_lwip_end();
+
+        if (b_sent)
+        {
+            gb_letters_changed = false;
+            /* Cast: 26 fits int. */
+            printf("barcode letters A-Z: %.*s\n", (int) BARCODE_LETTER_COUNT,
+                   g_out);
+        }
+    }
 }
 
 /*!
@@ -674,6 +733,7 @@ telemetry_run (void)
             }
 
             telemetry_publish_events();
+            telemetry_publish_letters();
             telemetry_publish_barcode();
         }
 

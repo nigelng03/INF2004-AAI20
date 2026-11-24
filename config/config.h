@@ -55,14 +55,16 @@
                                         /* right only ~75 deg -> 90/75.    */
 #define TURN_USE_COMPASS        1       /* Turns steer by the compass.     */
 #define TURN_COMPASS_LEAD_DEG   4.0f    /* Stop this early (coasting).     */
-/* Compass hard-iron correction (the car's own magnets), MEASURED 2026-11-17
- * by turning the car by hand on the mat: four quarter turns then read
- * +91/+91/+89/+90 deg. Redo if the IMU or motors move.
+/* Compass hard-iron correction (the car's own magnets), MEASURED 2026-11-24
+ * from one slow full turn by hand on the mat (ellipse fit, all directions
+ * covered, fit radius 0.87-1.10). The 17 Nov values (118, -190, 542, 534)
+ * no longer matched: a left turn test read 91 deg but was really ~137.
+ * Redo at the place you test, and if the IMU, motors or cables move.
  */
-#define MAG_CENTRE_X_MG         118
-#define MAG_CENTRE_Y_MG         (-190)
-#define MAG_RADIUS_X_MG         542
-#define MAG_RADIUS_Y_MG         534
+#define MAG_CENTRE_X_MG         149
+#define MAG_CENTRE_Y_MG         (-97)
+#define MAG_RADIUS_X_MG         365
+#define MAG_RADIUS_Y_MG         373
 #define TURN_TOLERANCE_DEG      3.0f    /* After a turn: correct if off  */
 #define TURN_FIX_SPEED_MM_S     35.0f   /* by more, slowly, at most      */
 #define TURN_FIX_TRIES          3u      /* this many times.              */
@@ -167,9 +169,11 @@
 #define BARCODE_TEST_SPEED_MM_S 100.0f  /* far (no line needed) and stop.   */
 
 /* Barcodes are "*letter*", letter A-Z; every letter is read and reported,
- * but only A-D turn (course brief). Letter -> command, from the write-up's
- * example table: A left, B right, C straight, D U-turn. The track sheets
- * photographed on 2026-11-03 are 'A' and 'Y' ('Y' is reported, ignored).
+ * and acts only if it is in the list. These four are the list at power-on
+ * (the write-up's example: A left, B right, C straight, D U-turn); the
+ * examiner's list (any letters, e.g. M L, Q L, X R) is set from the
+ * dashboard (tools/live.py key k), no reflash.
+ * The track sheets photographed on 2026-11-03 are 'A' and 'Y'.
  */
 #define BARCODE_LETTER_LEFT     'A'
 #define BARCODE_LETTER_RIGHT    'B'

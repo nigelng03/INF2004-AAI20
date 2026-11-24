@@ -23,6 +23,8 @@
 #include "barcode_scan.h"
 #include "packed.h"
 
+#define BARCODE_LETTER_COUNT 26u  /* One action per letter A..Z. */
+
 void             barcode_init(void);
 void             barcode_start_task(void);
 bool             barcode_busy(void);
@@ -34,6 +36,8 @@ bool             barcode_raw_ready(uint8_t * p_number, uint16_t * p_count);
 packed_barcode_raw_t const * barcode_raw_samples(void);
 void             barcode_raw_release(void);
 packed_nav_cmd_t barcode_command_for(packed_barcode_result_t const * p_result);
+bool             barcode_set_letters(char const * p_letters);
+void             barcode_get_letters(char * p_letters);
 uint16_t         barcode_get_last(uint16_t * p_bins, uint16_t max_count,
                                   barcode_scan_result_t * p_scan,
                                   packed_barcode_result_t * p_result);
