@@ -32,13 +32,7 @@
 #define MIN_MOVED_COUNTS   20      /* Less = the wheels did not turn.      */
 #define BARCODE_STACK_WORDS 1024u
 #define RAW_MAX            2048u   /* Raw samples kept: 4 s at 2 ms.       */
-
-/* One row of the letter -> command table. */
-typedef struct
-{
-    char             letter;
-    packed_nav_cmd_t command;
-} barcode_map_t;
+#define FIRST_LETTER       'A'
 
 /* One reading from before a trigger. */
 typedef struct
@@ -49,13 +43,23 @@ typedef struct
     uint16_t value;               /* ADC reading.       */
 } barcode_sample_t;
 
-static barcode_map_t const g_commands[] =
+/* What each letter A..Z does (NAV_NONE = read and reported, no action).
+ * Starts as config.h; the examiner's list is set from the dashboard
+ * (tools/live.py key k) through barcode_set_letters(). Each entry is one
+ * byte, so the barcode task never sees half of one written.
+ */
+static volatile uint8_t g_letter_action[BARCODE_LETTER_COUNT] =
 {
-    {BARCODE_LETTER_LEFT, NAV_LEFT},
-    {BARCODE_LETTER_RIGHT, NAV_RIGHT},
-    {BARCODE_LETTER_STRAIGHT, NAV_STRAIGHT},
-    {BARCODE_LETTER_UTURN, NAV_UTURN}
+    [BARCODE_LETTER_LEFT - FIRST_LETTER]     = NAV_LEFT,
+    [BARCODE_LETTER_RIGHT - FIRST_LETTER]    = NAV_RIGHT,
+    [BARCODE_LETTER_STRAIGHT - FIRST_LETTER] = NAV_STRAIGHT,
+    [BARCODE_LETTER_UTURN - FIRST_LETTER]    = NAV_UTURN
 };
+
+/* The action codes used on the wire, indexed by packed_nav_cmd_t. */
+static char const g_action_codes[] = "-LRSU";
+#define ACTION_CODES (sizeof(g_action_codes) - 1u)
+
 
 static volatile bool  gb_busy;
 static volatile bool  gb_cancel;    /* Drop the capture in progress. */
@@ -149,8 +153,9 @@ barcode_busy (void)
 /*!
  * @brief Map a decoded barcode to a navigation command.
  *
- * The letters are set in config.h (BARCODE_LETTER_*). Any other letter (for
- * example the track's 'Y') maps to NAV_NONE: it is reported, not acted on.
+ * The letters start as config.h (BARCODE_LETTER_*); the examiner's list
+ * is set from the dashboard (barcode_set_letters). A letter with no action
+ * (for example the track's 'Y') maps to NAV_NONE: reported, not acted on.
  *
  * @param[in] p_result  The decoded barcode.
  *
@@ -166,17 +171,74 @@ barcode_command_for (packed_barcode_result_t const * p_result)
         /* Cast: c0 is a 6-bit field, so it fits uint8_t. */
         char letter = code39_char((uint8_t) p_result->f.c0);
 
-        for (uint32_t index = 0u;
-             index < (sizeof(g_commands) / sizeof(g_commands[0])); index++)
+        if ((letter >= FIRST_LETTER)
+            && (letter <= 'Z'))
         {
-            if (g_commands[index].letter == letter)
-            {
-                command = g_commands[index].command;
-            }
+            /* Cast: the table only holds packed_nav_cmd_t values. */
+            command = (packed_nav_cmd_t)
+                      g_letter_action[letter - FIRST_LETTER];
         }
     }
 
     return (command);
+}
+
+/*!
+ * @brief Set what every letter does (the examiner gives the list on the day).
+ *
+ * @param[in] p_actions  BARCODE_LETTER_COUNT characters, one per letter
+ *                       A..Z: 'L' left, 'R' right, 'S' straight, 'U' U-turn,
+ *                       '-' nothing.
+ *
+ * @return true if every character was valid and the list is now in use
+ *         (false: nothing changed).
+ */
+bool
+barcode_set_letters (char const * p_actions)
+{
+    uint8_t actions[BARCODE_LETTER_COUNT];
+    bool    b_valid = (NULL != p_actions);
+
+    for (uint32_t index = 0u; b_valid && (index < BARCODE_LETTER_COUNT);
+         index++)
+    {
+        b_valid = false;
+
+        for (uint32_t code = 0u; code < ACTION_CODES; code++)
+        {
+            if (g_action_codes[code] == p_actions[index])
+            {
+                /* Cast: code < 5, a packed_nav_cmd_t value. */
+                actions[index] = (uint8_t) code;
+                b_valid        = true;
+            }
+        }
+    }
+
+    for (uint32_t index = 0u; b_valid && (index < BARCODE_LETTER_COUNT);
+         index++)
+    {
+        g_letter_action[index] = actions[index];
+    }
+
+    return (b_valid);
+}
+
+/*!
+ * @brief What every letter does now (same layout as barcode_set_letters).
+ *
+ * @param[out] p_actions  BARCODE_LETTER_COUNT characters.
+ */
+void
+barcode_get_letters (char * p_actions)
+{
+    for (uint32_t index = 0u; index < BARCODE_LETTER_COUNT; index++)
+    {
+        uint8_t action = g_letter_action[index];
+
+        p_actions[index] = (action < ACTION_CODES) ? g_action_codes[action]
+                                                   : g_action_codes[0];
+    }
 }
 
 /*!

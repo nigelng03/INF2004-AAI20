@@ -63,7 +63,9 @@ Read `docs/` for detail: `architecture.md`, `interfaces.md`, `pin_layout.md`,
    - **`python tools/live.py`** (2026-11-10, panels 2026-11-17): live wireless dashboard over WiFi/MQTT, no
      USB needed. Shows state, raw IR sensors, line error, wheel speeds, roll/lift,
      obstacle distance (20 Hz `.../f` frame), a `BARCODES READ:` line and the event list.
-     Keys: `g` START, space STOP (aborts any move at once), `l`/`r`/`u` turn test
+     Keys: `g` START, space STOP (aborts any move at once), `k` set the examiner's
+     barcode list, e.g. `M L, Q L, X R, B U` (letter + L/R/S/U; kept on the broker),
+     `l`/`r`/`u` turn test
      (car IDLE), `q` quit. Idle LED 2 = barcode sensor (white / red). Everything is saved
      in `logs/<date_time>/` (git-ignored): `live.csv`, `events.txt`, every barcode
      capture (`barcode_*_<letter>.txt`, same format as `console.py dump`) and its raw

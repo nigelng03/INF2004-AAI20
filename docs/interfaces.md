@@ -57,6 +57,8 @@ Topic base `robocar/robocar-01/`.
 | `br` | car -> PC, after `bc` | 4 + 2.5 per sample | header 32: version 3, capture 5, part 6, parts 6, total 12; then up to 64 samples x 20 bits (`packed_barcode_raw_t`) |
 | `s` | car -> PC, retained | 1 | 1 = online, 0 = offline (last will) |
 | `c` | PC -> car | 1 | command 3 + argument 5: 1 START, 2 STOP, 3 SPEED (arg x 16 mm/s), 4 NAV (arg = nav command) |
+| `map` | PC -> car, retained | 26 | what each letter A..Z does, one ASCII byte each: `L` left, `R` right, `S` straight, `U` U-turn, `-` nothing; retained so the car gets it again after a restart (live.py key `k`) |
+| `m` | car -> PC, retained | 26 | the list the car is using (same layout); sent on connect and after every `map` (an invalid `map` is ignored) |
 
 Live dashboard (saves everything to `logs/`): `python tools/live.py [broker-ip]`.
 Decode / send from a PC: `python tools/decode_frames.py live <broker-ip>`,
